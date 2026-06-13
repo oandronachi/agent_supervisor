@@ -1,0 +1,15 @@
+{
+  "name": "textkit-pytest",
+  "harness_subdir": "",
+  "seed": ["run_tests.py", "conftest.py", "tests/**"],
+  "ignore": ["__pycache__", ".pytest_cache"],
+  "class_roots": {"CODE": ["src/**"]},
+  "class_priority": {"CODE": 0},
+  "validate": {
+    "command": ["python", "run_tests.py"],
+    "cwd": ".",
+    "summary_regex": "SUMMARY result=([A-Za-z_]+)",
+    "pass_token": "OK",
+    "summary_json": ""
+  }
+}

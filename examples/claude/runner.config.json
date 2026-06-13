@@ -1,0 +1,18 @@
+{
+  "_README": "EXAMPLE config: CLAUDE (Claude Code) as the only agent, skills DISABLED so you need no skills workspace to try the tool. Because only one agent is configured, cross-vendor review is impossible -- 'allow_degraded_review' lets claude review its own work (stamped degraded-same-vendor) so packages can still finalize. 'claude -p' needs --permission-mode acceptEdits AND an explicit --allowedTools list or it answers to stdout and never writes files. Run from the repo root, e.g.:  python run.py .\\_out\\claude-1 --command-center examples\\claude\\1-command-center-only\\backlog.md --config examples\\claude\\runner.config.json   (add --docs / --infra for levels 2 and 3).",
+  "first_agent": "claude",
+  "require_cross_vendor_review": false,
+  "allow_degraded_review": true,
+  "required_approvals": 1,
+  "print_prompt": true,
+  "agents": [
+    {
+      "_comment": "Anthropic Claude Code (Max). 'claude login' with Max; never set ANTHROPIC_API_KEY. The Bash(...) allowance lets it run pytest for the infra example; harmless for levels 1-2. skills_enabled false -> no skills workspace required.",
+      "name": "claude", "vendor": "anthropic", "driver": "cli", "drop_box": ".claude-drop",
+      "model_hint": "claude-opus-4-8", "require_hash": false,
+      "roles": ["implementer", "reviewer"], "role_bias": "implementer",
+      "cli_command": ["claude", "-p", "{prompt_text}", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash(python:*),Bash(python3:*),Bash(pytest:*)"],
+      "skills_enabled": false
+    }
+  ]
+}

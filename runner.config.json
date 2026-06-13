@@ -1,0 +1,105 @@
+{
+  "_README": "agent_supervisor config. Search order: --config <path>, runner.config.json in the implementation/output folder, in its parent, in the cwd, then THIS file beside run.py, then built-in defaults. Underscore (_) keys are documentation and are ignored by the loader.",
+  "_README_inputs": "Inputs are passed on the CLI, not here: the positional path is the OUTPUT folder (used as-is, no project tree assumed); --command-center (the work-package backlog file) is required; --docs (spec files AND/OR folders, '|'-separated; folders expand to their files) and --infra (a file OR folder, any layout) are optional (absent docs -> reviewer judges against the command center; absent infra -> infra-degraded).",
+  "_README_agents": "Codex is implementer-biased ('codex exec --sandbox workspace-write' runs local builds without spending Claude Agent-SDK credit). Claude is reviewer-biased; its review turns are shell-free, its implementation turns get a narrow Bash(...) allowance. Both launch on personal subscriptions: do NOT set OPENAI_API_KEY / ANTHROPIC_API_KEY (the runner scrubs them from the child env and verifies blank).",
+  "_README_config_split": "TWO levels of configuration, kept separate on purpose. (1) THIS file = TOOL/ORG config: agents, turn order, review policy, self-healing bounds, timings, skills. It is NOT project-specific. (2) The INFRA DESCRIPTOR (infra-adapter.json, AI-generated once or supplied) = PER-PROJECT config: class_roots (writable globs per work-product class), class_priority (scheduling order), seed, ignore, and the validate command + result parsing. Anything that depends on WHICH project you build lives in the descriptor, never here. The work packages carry the rest (ids, classes, artifacts, acceptance). No project specifics or class names are hardcoded in the runner.",
+
+  "first_agent": "codex",
+  "_first_agent": "Tie-break for the D'Hondt turn order: ties favor first_agent, so 1:1 weights reproduce a clean alternation starting here.",
+
+  "_agent_ratio": "OPTIONAL static turn weights as {\"<agent_name>\": <weight>} (e.g. {\"codex\": 6, \"claude\": 3}) -- the persistent form of the --ratio <name>=<weight> CLI flag, which wins when supplied. D'Hondt highest-averages spreads the turns as evenly as possible; weight 0 excludes a vendor; omitted/{} (default) = equal 1:1. WHAT the weights govern (implementer turns vs every call) is set by ratio_scope below.",
+
+  "default_driver": "cli",
+  "_default_driver": "'cli' = the runner launches the agent CLI itself each turn (hands-off, recommended). 'watch' = the runner only arms the baton and an external trigger (standing session / scheduled task) runs the agent. Set here, this overrides each agent's own 'driver'; delete to use per-agent 'driver'.",
+
+  "require_cross_vendor_review": true,
+  "_require_cross_vendor_review": "Keep the reviewer a DIFFERENT vendor than the implementer (independent review). Finalization needs validation green AND a recorded 'approved'.",
+
+  "allow_degraded_review": false,
+  "_allow_degraded_review": "When true AND no independent vendor is available, a fresh same-vendor reviewer runs and is durably stamped review_mode: degraded-same-vendor. When false, such a package is blocked: independent-review-unavailable.",
+
+  "required_approvals": 2,
+  "_required_approvals": "Consecutive approving reviews of the SAME validated candidate required before a package is finalized (default 1). With 2, a second independent reviewer runs after the first approves and finalize needs BOTH; any rework/block breaks the streak.",
+
+  "ratio_scope": "all",
+  "_ratio_scope": "'implement' (default) = the D'Hondt ratio governs only implementer turns; reviews stay cross-vendor independent. 'all' = one shared counter spans EVERY turn (implement+review), so a skewed ratio pays for itself with rotation-self-review rather than spending a turn on the other vendor. Set weights with --ratio <name>=<weight> (or agent_ratio).",
+
+  "auto_upstream": false,
+  "upstream_runner_path": null,
+  "_auto_upstream": "If the command center is missing, route to the configured upstream planning runner (upstream_runner_path) to produce a backlog, then resume. The runner NEVER infers a backlog from docs. Without upstream_runner_path this becomes a bounded needs-human escalation.",
+
+  "max_rework_iters": 20,
+  "_max_rework_iters": "K: rework attempts for one package before it is blocked and escalated (spec section 11).",
+
+  "on_rework_exhausted": "halt",
+  "_on_rework_exhausted": "At max_rework_iters: 'halt' (default) = block it AND stop the run as needs-human; 'block' = block it but keep other ready packages moving; 'retry' = never block (risks an unbounded loop).",
+
+  "consecutive_failure_factor": 2,
+  "_consecutive_failure_factor": "Deadlock guard: escalate to needs-human after (factor x agent count) CONSECUTIVE turn FAILURES (timeout/stall, missing-tool, content-reject; quota-pause excluded). Default 2. Resets on any finalize. Also bounds per-candidate REVIEW-FAULT re-reviews (factor x reviewer-count). Distinct from max_rework_iters.",
+
+  "oscillation_limit": 5,
+  "_oscillation_limit": "LAST-RESORT escalation: after this many UNRESOLVED review disagreements (a split the deliberation could NOT synthesize, falling back to a conservative rework) the package is blocked as 'review-disagreement' and escalated (both positions logged in spec-decisions.md). Resolved consensuses and ordinary reworks do NOT count. Default 5; 0 disables.",
+
+  "reviewer_consensus": true,
+  "_reviewer_consensus": "On a review SPLIT, run DELIBERATION: each reviewer sees the other's position and is urged to PROPOSE a concrete resolution and converge -- a synthesis honoring both requirements is usually possible. Consensus = a unanimous verdict OR a shared proposed_resolution; the agreed fix is recorded verbatim in spec-decisions.md and applied with a citing 'SPEC-DECISION <id>' source comment, then finalized. Needs >=2 reviewer agents. Set false to disable.",
+
+  "deliberation_rounds": 2,
+  "_deliberation_rounds": "Max deliberation rounds for reviewers to converge before a split falls back to a conservative rework. Default 2.",
+
+  "turn_timeout_sec": 3600,
+  "started_grace_sec": 300,
+  "heartbeat_stall_sec": 900,
+  "poll_interval_sec": 15,
+  "notify_cadence_sec": 3600,
+  "_timings": "turn_timeout_sec = hard cap on one turn. started_grace_sec = wait for a 'started' marker (watch). heartbeat_stall_sec = max heartbeat age before a stall. poll_interval_sec = drop-box poll cadence. notify_cadence_sec = min spacing for routine pings.",
+
+  "cc_history_keep": 12,
+  "_cc_history_keep": "Command-center self-heal: how many rolling pre-write backups to keep under _runner/cc_history/ (the points the runner restores the backlog from if a write is ever found corrupt). Older ones are pruned. Default 12; minimum 1.",
+
+  "_skills": "Skills are configured PER CLIENT, on each entry in 'agents' below (skills_enabled + skills_root). No global skills setting; an agent that omits a field auto-discovers (skills_root) or defaults to enabled (skills_enabled).",
+  "_workspace_root": "OPTIONAL, skill auto-discovery only: start of the UPWARD search for .claude/skills when an agent sets no skills_root. Defaults to the project folder. No effect while every agent pins its own skills_root.",
+
+  "notify_console": true,
+  "notify_os_toast": false,
+  "notify_email": null,
+  "_notify": "notify_console = always-on single-line channel. notify_os_toast = opt-in Windows toast (off by default). notify_email = {smtp_host, smtp_port, user, password, from, to} for immediate events only.",
+
+  "git_executable": "git",
+  "_git_executable": "Git binary for ephemeral worktrees + real baseline SHAs. 'git' resolves on PATH; set an absolute path otherwise. Git is OPTIONAL -- without a repo the runner uses a synthesized rr-<timestamp> revision + filesystem snapshots.",
+  "print_prompt": true,
+  "_print_prompt": "Echo each turn's exact prompt to the console (and write it to <drop_box>/_prompt.txt) so a run is auditable.",
+
+  "_agents": "Each entry's tunable fields (omit any to default): name; vendor ('openai'/'anthropic' -- keys cross-vendor review independence); driver ('cli'/'watch'); drop_box; model_hint; require_hash (manifest MUST carry sha256s); roles (subset of ['implementer','reviewer']); role_bias; cli_command (argv template; {prompt_text}/{drop_box} substituted) with optional cli_command_by_role; cli_cwd; plus per-client skills_enabled / skills_root.",
+
+  "agents": [
+    {
+      "_comment": "OpenAI Codex (Pro). 'codex login' -> ChatGPT; never set OPENAI_API_KEY. Prompt piped via STDIN (trailing '-'); --skip-git-repo-check avoids the 'not a trusted directory' refusal. require_hash true. role_bias 'implementer'.",
+      "name": "codex", "vendor": "openai", "driver": "cli", "drop_box": ".codex-drop",
+      "model_hint": "gpt-5.5-pro", "require_hash": true,
+      "roles": ["implementer", "reviewer"], "role_bias": "implementer",
+      "cli_command": ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "-"],
+      "cli_cwd": "",
+      "_skills_enabled": "Per-client skill prep for THIS agent: when true, sync this Codex client's mirror (.claude/skills -> .agents/skills) + run skill_audit.py if present, and point each of its turns at the matching language/domain skill. Set false to skip skills for just this client; omit to default to true.",
+      "skills_enabled": true,
+      "_skills_root": "This client's authoritative skills root (the dir holding .agents/skills + AGENTS.md). Used as-is (discovery skipped); each turn is handed the EXACT path <skills_root>\\.agents\\skills\\<name>\\SKILL.md so Codex reads the right file instead of its default ~/.codex/skills. Omit to auto-discover by walking up from the project folder.",
+      "skills_root": "C:\\Personal\\Work"
+    },
+    {
+      "_comment": "Anthropic Claude Code (Max). 'claude login' with Max; never set ANTHROPIC_API_KEY. acceptEdits + explicit --allowedTools are REQUIRED or claude -p answers to stdout and never writes files. require_hash false. role_bias 'reviewer'. Review turns are shell-free; implementation turns get a narrow Bash(...) allowance -- tailor it to your project's toolchain.",
+      "_cli_command_by_role": "Per-role argv overrides: the 'reviewer' command drops Bash entirely (independent reasoning review); the 'implementer' command adds a narrow Bash(...) allowance so the agent can compile/reproduce when assigned implementation.",
+      "name": "claude", "vendor": "anthropic", "driver": "cli", "drop_box": ".claude-drop",
+      "model_hint": "claude-opus-4-8", "require_hash": false,
+      "roles": ["implementer", "reviewer"], "role_bias": "reviewer",
+      "cli_command": ["claude", "-p", "{prompt_text}", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch", "--disallowedTools", "Bash"],
+      "cli_command_by_role": {
+        "reviewer": ["claude", "-p", "{prompt_text}", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch", "--disallowedTools", "Bash"],
+        "implementer": ["claude", "-p", "{prompt_text}", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash(cmake:*),Bash(ctest:*),Bash(python:*),Bash(python3:*),Bash(ninja:*),Bash(git:*)"]
+      },
+      "cli_cwd": "",
+      "_skills_enabled": "Per-client skill prep for THIS agent: when true, point each of its turns at the matching language/domain skill. Set false to skip skills for just this client; omit to default to true.",
+      "skills_enabled": true,
+      "_skills_root": "This client's authoritative skills root (the dir holding .claude/skills). Used as-is (discovery skipped); each turn is handed the EXACT path <skills_root>\\.claude\\skills\\<name>\\SKILL.md so Claude reads the right file. Omit to auto-discover by walking up from the project folder.",
+      "skills_root": "C:\\Personal\\Work"
+    }
+  ]
+}

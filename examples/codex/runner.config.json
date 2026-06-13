@@ -1,0 +1,18 @@
+{
+  "_README": "EXAMPLE config: CODEX as the only agent, skills DISABLED so you need no skills workspace to try the tool. Because only one agent is configured, cross-vendor review is impossible -- 'allow_degraded_review' lets codex review its own work (stamped degraded-same-vendor) so packages can still finalize. Run from the repo root, e.g.:  python run.py .\\_out\\codex-1 --command-center examples\\codex\\1-command-center-only\\backlog.md --config examples\\codex\\runner.config.json   (add --docs / --infra for levels 2 and 3).",
+  "first_agent": "codex",
+  "require_cross_vendor_review": false,
+  "allow_degraded_review": true,
+  "required_approvals": 1,
+  "print_prompt": true,
+  "agents": [
+    {
+      "_comment": "OpenAI Codex (Pro). 'codex login' -> ChatGPT; never set OPENAI_API_KEY. Prompt piped via STDIN (trailing '-'). skills_enabled false -> no skills workspace required.",
+      "name": "codex", "vendor": "openai", "driver": "cli", "drop_box": ".codex-drop",
+      "model_hint": "gpt-5.5-pro", "require_hash": true,
+      "roles": ["implementer", "reviewer"], "role_bias": "implementer",
+      "cli_command": ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "-"],
+      "skills_enabled": false
+    }
+  ]
+}
