@@ -27,11 +27,29 @@ from .core import (atomic_write_json, atomic_write_text, backup_if_exists, appen
 # --------------------------------------------------------------------------- #
 # Harvest + publish.
 # --------------------------------------------------------------------------- #
+def is_container_dest(dest: str, all_dests) -> bool:
+    """True if `dest` denotes a DIRECTORY/container rather than a file: it ends with a path separator,
+    or it is a strict PARENT of another declared dest (e.g. 'src/pkg/schemas' when 'src/pkg/schemas/x.py'
+    is also declared). Such a dest must NEVER be written as a file -- a declared directory artifact is
+    realized by the files inside it; writing the bare directory collides with its own contents (the
+    children's parent dir already exists as a file) -> FileExistsError. See harvest_overlay."""
+    d = dest.replace("\\", "/").strip()
+    if d.endswith("/"):
+        return True
+    pfx = d.rstrip("/") + "/"
+    return any(o != dest and o.replace("\\", "/").strip().startswith(pfx) for o in all_dests)
+
+
 def harvest_overlay(drop, manifest) -> Dict[str, bytes]:
     """Read the manifest-listed files from the drop-box into a {dest: bytes} overlay used to build a
-    clean validation checkout. Only declared files are read (nothing else in the drop-box is trusted)."""
+    clean validation checkout. Only declared files are read (nothing else in the drop-box is trusted).
+    DIRECTORY/container dests (see `is_container_dest`) are skipped -- a declared directory artifact is
+    realized by the files inside it, so writing the bare directory as a file would collide with them."""
+    dests = [f.dest for f in manifest.files]
     overlay: Dict[str, bytes] = {}
     for f in manifest.files:
+        if is_container_dest(f.dest, dests):
+            continue
         src_abs = drop.staged_file(f.src)
         if os.path.isfile(src_abs):
             with open(src_abs, "rb") as fh:
@@ -61,6 +79,41 @@ def publish_increment(cfg, manifest, overlay: Dict[str, bytes]) -> List[str]:
                       f"{utcnow()} | publish | wp={manifest.work_package_id} | {f.dest}"
                       + (f" (existing -> {os.path.basename(bk)})" if bk else ""))
     return published
+
+
+def apply_deletions(root: str, deletions) -> List[tuple]:
+    """SOFT-delete each declared in-tree path the SAME way a superseded file is handled on replace: MOVE it
+    out of the tree into '<root>/_historical_files/<dir>/<ts>_deleted_<name>_' (timestamp-PREFIXED, trailing
+    underscore so a 'glob *.ext' never picks it up) and record it in _historical_files/_moved.log. Nothing is
+    destroyed -- the bytes are preserved in the archive -- but the original path is gone, so consumers and the
+    repo-shape existence check no longer see it. Idempotent: a missing path is skipped. Used for BOTH the
+    validation checkout and the canonical repo so they agree. Returns (rel_path, archived_abs) per move.
+    Callers must scope-check the paths first."""
+    done: List[tuple] = []
+    for rel in deletions or []:
+        rel = str(rel).replace("\\", "/").strip().strip("/")
+        if not rel:
+            continue
+        src = os.path.join(root, *rel.split("/"))
+        if not os.path.exists(src):                       # already gone / never existed -> no-op
+            continue
+        bk = backup_if_exists(src, archive_root=root, tag="deleted")   # move -> _historical_files (not destroyed)
+        if bk:
+            done.append((rel, bk))
+    return done
+
+
+def publish_deletions(cfg, manifest) -> List[str]:
+    """Apply the manifest's soft-deletions to the canonical repository: each declared in-scope path is MOVED
+    to _historical_files as a '<ts>_deleted_<name>_' archive (the same mechanism as a replaced file) and
+    logged. Returns the archived paths (relative to the repo root)."""
+    out: List[str] = []
+    for rel, bk in apply_deletions(cfg.implementation_root, getattr(manifest, "deletions", []) or []):
+        relbk = os.path.relpath(bk, cfg.implementation_root).replace(os.sep, "/")
+        out.append(relbk)
+        append_runlog(cfg.runlog_path,
+                      f"{utcnow()} | delete | wp={manifest.work_package_id} | {rel} -> {relbk}")
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -195,8 +248,9 @@ def archive_turn(cfg, drop, worktree_path: Optional[str], wp_id: str, role: str,
 
 def quarantine_output(cfg, drop, wp_id: str, reason: str) -> str:
     """Move malformed or scope-violating drop-box output into `_runner/quarantine/` for inspection.
-    Returns the quarantine path."""
-    dest = os.path.join(cfg.quarantine_dir, f"{_safe(wp_id)}_{ts_compact()}")
+    Returns the quarantine path. Folder name is `<ts>_<wp>_quarantine` — timestamp-first, role tag last,
+    matching `_history`/`work` so quarantine entries sort chronologically like everything else."""
+    dest = os.path.join(cfg.quarantine_dir, f"{ts_compact()}_{_safe(wp_id)}_quarantine")
     os.makedirs(dest, exist_ok=True)
     drop.archive_to(dest)
     atomic_write_text(os.path.join(dest, "_reason.txt"), f"{utcnow()}\n{reason}\n")

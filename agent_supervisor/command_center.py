@@ -187,17 +187,31 @@ class WorkPackage:
 
     def artifact_paths(self) -> List[str]:
         """Artifact entries that denote DESTINATION paths/globs (not 'symbols:' declarations or
-        prose). An entry is a path if it doesn't start with a known non-path tag and looks like a
-        relative path (has a '/' or a file extension)."""
+        prose). An entry's head token is a path if it has a '/' or '**', OR a file extension, OR is a
+        DOTFILE (e.g. `.python-version`, `.gitignore`), OR is a common extensionless repo file
+        (e.g. `LICENSE`, `Makefile`, `Dockerfile`). The dotfile/bare-file cases matter because such
+        files are legitimately declared as artifacts but have no '/' and no `.ext`; missing them here
+        would drop them from the scope allowlist while acceptance criteria still require them — an
+        impossible-to-satisfy package (scope forbids the file, review demands it)."""
+        bare = {"license", "licence", "copying", "notice", "authors", "contributors", "codeowners",
+                "readme", "changelog", "makefile", "dockerfile", "procfile", "vagrantfile",
+                "jenkinsfile", "gemfile", "rakefile", "brewfile"}
         out = []
         for a in self.artifacts:
             s = a.strip()
             low = s.lower()
             if low.startswith(("symbols:", "symbol:", "note:", "notes:")):
                 continue
-            head = s.split()[0] if s.split() else s
-            if "/" in head or re.search(r"\.[A-Za-z0-9]{1,6}$", head) or "**" in head:
-                out.append(head.rstrip(",;"))
+            head = (s.split()[0] if s.split() else s).rstrip(",;")
+            base = head.rsplit("/", 1)[-1]
+            is_path = (
+                "/" in head or "**" in head
+                or re.search(r"\.[A-Za-z0-9]{1,6}$", head) is not None   # has a file extension
+                or (base.startswith(".") and len(base) > 1)              # a dotfile (.python-version, .gitignore)
+                or base.lower() in bare                                  # a bare repo file (LICENSE, Makefile, …)
+            )
+            if is_path:
+                out.append(head)
         return out
 
 
@@ -234,6 +248,25 @@ class CommandCenter:
         self.text = text
         self.packages = packages
         self.by_id: Dict[str, WorkPackage] = {p.id: p for p in packages if p.id}
+
+    def owner_of(self, path: str) -> Optional[WorkPackage]:
+        """The non-superseded package whose DECLARED artifacts cover `path` (literal, directory subtree,
+        or glob), or None if no package declares it. Lets the runner decide whether an out-of-scope path
+        may be granted to a stuck package (unowned, or owned by an already-finalized package) or must be
+        routed to its still-unfinalized owner -- the generic, project-agnostic basis for scope auto-resolution."""
+        from .scope import glob_match
+        rel = (path or "").replace("\\", "/").strip("/")
+        if not rel:
+            return None
+        for p in self.packages:
+            if p.is_superseded:
+                continue
+            for pat in p.artifact_paths():
+                sp = pat.replace("\\", "/").strip("/")
+                spw = re.sub(r"<[^<>/]+>", "*", sp)   # a '<placeholder>' segment matches any concrete value
+                if rel == sp or (pat.rstrip().endswith("/") and rel.startswith(sp + "/")) or glob_match(rel, spw):
+                    return p
+        return None
 
     # ---- graph helpers ---------------------------------------------------- #
     def _dependents(self) -> Dict[str, List[str]]:

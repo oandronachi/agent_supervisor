@@ -168,9 +168,10 @@ def _record_historical_move(archive_root: str, original_path: str, backup_path: 
         pass
 
 
-def backup_if_exists(path: str, archive_root: str = None) -> str | None:
+def backup_if_exists(path: str, archive_root: str = None, tag: str = "existing") -> str | None:
     """If `path` exists, move it aside to a timestamped backup and return the backup path (else None).
-    The name is `<ts>_existing_<name>_`: the sortable timestamp PREFIX keeps versions ordered, and the
+    The name is `<ts>_<tag>_<name>_` (tag defaults to 'existing' for a file superseded on replace; pass
+    tag='deleted' for an intentional removal): the sortable timestamp PREFIX keeps versions ordered, and the
     TRAILING underscore changes the extension (scope.hpp -> ..._existing_scope.hpp_) so a bulk include /
     glob like '*.hpp' never picks the backup up by mistake.
 
@@ -200,12 +201,12 @@ def backup_if_exists(path: str, archive_root: str = None) -> str | None:
         os.makedirs(out_dir, exist_ok=True)
     else:
         out_dir = src_dir                    # legacy mode: leave the backup right beside the original
-    # Backup name is "<ts>_existing_<name>_"; if two land in the same millisecond, disambiguate with a counter.
-    backup = os.path.join(out_dir, f"{ts}_existing_{base}_")
+    # Backup name is "<ts>_<tag>_<name>_"; if two land in the same millisecond, disambiguate with a counter.
+    backup = os.path.join(out_dir, f"{ts}_{tag}_{base}_")
     i = 0
     while os.path.exists(backup):
         i += 1
-        backup = os.path.join(out_dir, f"{ts}_{i}_existing_{base}_")
+        backup = os.path.join(out_dir, f"{ts}_{i}_{tag}_{base}_")
     try:
         os.replace(path, backup)            # atomic within one volume
     except OSError:

@@ -4,7 +4,7 @@ This file records everything configured **outside the Python scripts** that an `
 run needs, plus the change log. It is generic — it applies to any dev run, not one specific project.
 The scripts themselves are documented in `README.md`.
 
-*Last updated: 2026-06-13.*
+*Last updated: 2026-06-22.*
 
 ## How a dev run is wired
 
@@ -26,17 +26,19 @@ The scripts themselves are documented in `README.md`.
   deleted); a run that finds `_runner/dev_baton.json` resumes in place.
 - **Control state lives under `<output-folder>/_runner/`:** `dev_baton.json` (the per-turn
   durable state), `ledgers/<wp_id>.jsonl` (per-package event history), `validation/<wp_id>.json`,
-  `drops/` (the agents' write-scoped drop-boxes), `_history/` (archived turns), `quarantine/`
-  (malformed/scope-violating output), the persisted `infra-adapter.json`, `cc_history/` +
-  `command-center.orig.md` (rolling command-center backups for self-heal), `run.log`, and
-  `.repo-seeded`. The completion twins (`implementation-manifest.json`, `final-status-summary.md`,
+  `work/` (ephemeral worktrees/checkouts), `_history/` (archived turns and drop-boxes), `quarantine/`
+  (malformed/scope-violating output), the persisted `infra-adapter.json`, `scope_grants.json`,
+  `cc_history/` + `command-center.orig.md` (rolling command-center backups for self-heal), `run.log`,
+  and `.repo-seeded`. The completion twins (`implementation-manifest.json`, `final-status-summary.md`,
   `run.log`) are written at the output-folder root.
 - **Superseded outputs are archived, not clobbered.** When publishing an accepted file would overwrite an
   existing one, the prior file is MOVED to `<output-folder>/_historical_files/<reldir>/<ts>_existing_<name>_`
   (a sibling of `_runner/`, relative path preserved; excluded from worktree snapshots + harness seeding) so
   the published tree never accumulates `*_existing_*` clutter. Every move is appended to
-  `_historical_files/_moved.log` — original location, archive destination, and timestamp. (Only the artifact
-  publish does this; the in-place command-center self-heal backup is unchanged.)
+  `_historical_files/_moved.log` — original location, archive destination, and timestamp. A manifest
+  `deletions[]` entry uses the same mechanism with a `<ts>_deleted_<name>_` archive, so an accepted
+  package can remove an in-scope file without destroying the bytes. (Only artifact publish/delete does
+  this; the in-place command-center self-heal backup is unchanged.)
 - **Mode:** `cli` — the runner launches the agent CLIs itself each turn (hands-off). A `watch` driver
   exists for an externally-triggered turn (a standing session or scheduled task); the per-turn prompt
   then carries a watch preamble telling the agent to check the baton and act only on its turn.
@@ -116,27 +118,34 @@ schema with SHOUTING `_ADJUST_*` / `_ACTION_REQUIRED` notes on what to change an
   self-reviewing (tagged `rotation-self-review`) rather than spending a turn on the other vendor.
 - **Validation** — the per-project build/validate command and result parsing live in the infra
   descriptor (`validate.command`, `summary_regex`/`pass_token`, optional `summary_json`), schema-checked
-  then run in a clean checkout each turn. The legacy `infra_command`/`infra_subdir` keys are an OPTIONAL
-  degraded-mode fallback only (default empty); with no resolvable descriptor the run is `infra-degraded`
-  and uses generic multi-stack fallback lanes (a detected build file → its conventional command).
-- **Self-healing bounds** — `max_rework_iters` (K rework attempts before a package is blocked) and
-  `on_rework_exhausted` — what happens at K: `"halt"` (default; block the package **and** stop the run
-  as needs-human), `"block"` (block it but keep other ready packages moving), or `"retry"` (rework
-  unbounded). `consecutive_failure_factor` (default `2`) sets the repeated-turn-failure circuit-breaker:
-  the run escalates to needs-human after `factor × agent count` consecutive turn failures (timeouts,
-  stalls, missing tools, content-rejects; a quota-pause doesn't count), reset on any finalize. `oscillation_limit` (default `5`) is the review
-  **non-convergence** guard: after that many *unresolved* disagreements (a split the deliberation could
-  not synthesize), the package is blocked as `review-disagreement` and escalated to a human rather than thrashing.
-  `cc_history_keep` (default `12`, min `1`) sets how many rolling pre-write command-center backups are kept
-  under `_runner/cc_history/` for self-heal (older ones pruned). Plus the turn/stall/poll timings and
-  `notify_cadence_sec`.
+  then run in a clean checkout each turn. `harness_timeout_sec` can cap validation shorter than agent
+  turns. The legacy `infra_command`/`infra_subdir` keys are an OPTIONAL degraded-mode fallback only
+  (default empty); with no resolvable descriptor the run is `infra-degraded` and uses generic multi-stack
+  fallback lanes. Those lanes provision declared dependencies and retry when a command cannot run; if the
+  environment remains unavailable, the lane is skipped with a warning rather than treated as a code
+  failure. With a descriptor, environment-class harness failures can optionally run bounded AI
+  environment repair (`ai_self_heal`, `ai_self_heal_attempts`) and otherwise degrade to existence+scope,
+  recording that the full gate is deferred to a capable environment. `env_degrade_after` controls the
+  recurrence floor; `env_reprobe_every` can skip later doomed harness attempts while periodically
+  re-probing for recovery.
+- **Self-healing bounds** — `spec_feasibility_debate` (default `true`) enables the unified decision
+  ladder for stuck packages: advisory -> override -> auto-resolve. `spec_debate_after_rework` and
+  infeasibility signatures trigger the debate; `spec_decision_verify_after` decides when a prior decision
+  failed to move the same failure and the package climbs a rung. `max_rework_iters` is still the K bound,
+  but with the ladder on, reaching K queues terminal auto-resolve instead of blocking for a human. When
+  `spec_feasibility_debate` is disabled, `on_rework_exhausted` restores the legacy behavior: `"halt"`,
+  `"block"`, or `"retry"`. `oscillation_limit` is the review non-convergence threshold; with the ladder on,
+  it records an auto-resolve review decision instead of paging a human. `consecutive_failure_factor`
+  still guards repeated turn failures and review faults, while `cc_history_keep` controls rolling
+  command-center backups.
 - **Reviewer consensus & spec decisions** — `reviewer_consensus` (default `true`): when reviewers split,
   a deliberation (up to `deliberation_rounds`, default `2`) has them *propose and converge on a concrete
   resolution* — a synthesis honoring both sides (e.g. when two reviewers each insist on a different but individually-valid criterion, the resolution composes both rather than picking one).
   Consensus comes from a unanimous verdict **or** a shared proposed resolution; the agreed fix is recorded
   **verbatim** in an appendable `spec-decisions.md` and applied with a citing `SPEC-DECISION <id>` source
-  comment. Escalation is a **last resort** — only `oscillation_limit` (default `5`) *unresolved*
-  disagreements trigger it; resolved consensuses and ordinary reworks don't count. Needs ≥2 reviewer agents.
+  comment, then the applied diff is re-reviewed. The same log also records spec advisories/overrides,
+  auto-resolve decisions, scope grants, environment deferrals, foundation synthesis, and mechanical
+  command-center/terminal-gate repairs.
 - **Skills (per client)** — set on each agent entry: `skills_enabled` (default `true`) runs the
   run-start skill prep for that client; `skills_root` is its authoritative skills dir (Codex reads
   `<skills_root>\.agents\skills\<name>\SKILL.md`, Claude reads `<skills_root>\.claude\skills\…`). Omit
@@ -152,7 +161,7 @@ schema with SHOUTING `_ADJUST_*` / `_ACTION_REQUIRED` notes on what to change an
 - **Notifications** — `notify_console` (default `true`, the always-on single-line channel), `notify_os_toast`
   (default `false`, opt-in Windows toast), and `notify_email`
   (`{smtp_host, smtp_port, user, password, from, to}`; immediate events only — completion / deadlock /
-  needs-human).
+  needs-human / blocked).
 - **Other knobs** — `git_executable` (default `git`; set an absolute path if it isn't on PATH — git is
   OPTIONAL, the runner uses a synthesized `rr-<ts>` revision + filesystem snapshots without a repo), and
   `print_prompt` (default `true`; echo each turn's exact prompt to the console and to
@@ -163,14 +172,19 @@ schema with SHOUTING `_ADJUST_*` / `_ACTION_REQUIRED` notes on what to change an
 - **Crash recovery.** On startup the runner reloads `dev_baton.json`; if an implementer turn was in
   flight and a completed increment is already waiting in that agent's drop-box, it **reuses that
   increment** (harvest → validate → review) instead of re-launching the agent, so a large turn is not
-  wasted. Otherwise it reconciles statuses from the command center + ledgers.
+  wasted. Otherwise it reconciles statuses from the command center + ledgers: transient `in-progress`
+  and `awaiting-review` states return to ready states, and transient blocks such as quota or reviewer
+  unavailability are requeued on resume.
 - **Command-center self-heal.** Every status/ledger write keeps a rolling pre-write backup under
   `_runner/cc_history/` and is integrity-checked before it commits (a write that would drop a package
   or fail to take effect is refused). If the live backlog is ever found unreadable, the runner
-  restores the last known good backup.
-- **Failure ladder.** retry → vendor-handoff → quarantine → bounded `needs-human`, with
-  dependency-deadlock detection. `quota-pause` (subscription/credit exhaustion) records
-  vendor/excerpt/package/`pause_until` and does **not** count as rework.
+  restores the last known good backup. It can also repair unambiguous class/location divergence, inject a
+  missing foundation package, and wire terminal-gate dependency closure when those fixes are implied by
+  the descriptor or DAG.
+- **Failure ladder.** Turn failures still retry or hand off, malformed/scope-violating output is
+  quarantined, and dependency-deadlock detection still exists. Recurring validation/spec/review failures
+  feed the bounded decision ladder instead of looping indefinitely. `quota-pause` (subscription/credit
+  exhaustion) records vendor/excerpt/package/`pause_until` and does **not** count as rework.
 
 ## Change log
 

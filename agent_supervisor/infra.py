@@ -334,7 +334,16 @@ def run_harness(spec: InfraSpec, checkout_dir: str, timeout: int, scope_ok: bool
         ok = (parsed == spec.pass_token.upper())
     else:
         ok = (code == 0)
-    lanes = [LaneResult("infra-harness", ok, detail=(out or "")[-1500:], exit_code=code)]
+    # Preserve the harness's own result markers even when a noisy command (e.g. a dependency BUILD) floods
+    # the output past the 12000-char cap: otherwise FAILED_COMMAND= (the environment-classification signal,
+    # i.e. WHICH step failed) gets truncated out and a provisioning failure is misread as a code failure.
+    detail = (out or "")[-12000:]
+    markers = [ln for ln in (out or "").splitlines()
+               if ln.upper().startswith(("FAILED_COMMAND=", "MISSING_COMMAND=", "FAILED_EXIT=", "VALIDATION_RESULT="))]
+    if markers and not all(m in detail for m in markers):
+        mtext = "\n".join(markers)
+        detail = mtext + "\n...[harness output truncated]...\n" + detail[-(12000 - len(mtext) - 30):]
+    lanes = [LaneResult("infra-harness", ok, detail=detail, exit_code=code)]
     if not scope_ok:
         ok = False
         lanes.append(LaneResult("manifest-scope", False, "scope violation (forced fail)"))
@@ -381,7 +390,7 @@ def find_infra_doc(infra_root: Optional[str]) -> Optional[str]:
     return sorted(cands)[0] if cands else None
 
 
-def list_tree(infra_root: str, max_entries: int = 400) -> str:
+def list_tree(infra_root: str, max_entries: int = 2000) -> str:
     """A textual listing of files under the infra root (relative paths), capped — the structural
     context the analyst reasons over alongside the prose docs."""
     out: List[str] = []
@@ -430,8 +439,8 @@ def build_analyst_prompt(infra_root: str, infra_md_text: str, tree_listing: str,
                          agent_name: str) -> str:
     """The prompt for the infra-analyst turn: read the infra docs + tree and emit infra-adapter.json.
     No code is written; this only produces the descriptor the deterministic runner will consume."""
-    doc = (infra_md_text or "(no infra documentation found)")[:16000]
-    tree = (tree_listing or "(empty)")[:8000]
+    doc = (infra_md_text or "(no infra documentation found)")[:60000]
+    tree = (tree_listing or "(empty)")[:20000]
     return (
         f"You are the {agent_name} INFRA ANALYST for an agent_supervisor build. Read the project's "
         f"build/validate infrastructure documentation and file tree below, then emit a single JSON "

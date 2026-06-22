@@ -1,5 +1,6 @@
 {
   "_README": "agent_supervisor config. Search order: --config <path>, runner.config.json in the implementation/output folder, in its parent, in the cwd, then THIS file beside run.py, then built-in defaults. Underscore (_) keys are documentation and are ignored by the loader.",
+  "_ACTION_REQUIRED": "Local checked-in config. Agent skills_root values are already set for this machine; still verify every agent CLI is installed, on PATH, and logged in on a personal subscription (`codex login` / `claude login`). NEVER set OPENAI_API_KEY / ANTHROPIC_API_KEY -- the runner scrubs them from the child env and verifies they are blank.",
   "_README_inputs": "Inputs are passed on the CLI, not here: the positional path is the OUTPUT folder (used as-is, no project tree assumed); --command-center (the work-package backlog file) is required; --docs (spec files AND/OR folders, '|'-separated; folders expand to their files) and --infra (a file OR folder, any layout) are optional (absent docs -> reviewer judges against the command center; absent infra -> infra-degraded).",
   "_README_agents": "Codex is implementer-biased ('codex exec --sandbox workspace-write' runs local builds without spending Claude Agent-SDK credit). Claude is reviewer-biased; its review turns are shell-free, its implementation turns get a narrow Bash(...) allowance. Both launch on personal subscriptions: do NOT set OPENAI_API_KEY / ANTHROPIC_API_KEY (the runner scrubs them from the child env and verifies blank).",
   "_README_config_split": "TWO levels of configuration, kept separate on purpose. (1) THIS file = TOOL/ORG config: agents, turn order, review policy, self-healing bounds, timings, skills. It is NOT project-specific. (2) The INFRA DESCRIPTOR (infra-adapter.json, AI-generated once or supplied) = PER-PROJECT config: class_roots (writable globs per work-product class), class_priority (scheduling order), seed, ignore, and the validate command + result parsing. Anything that depends on WHICH project you build lives in the descriptor, never here. The work packages carry the rest (ids, classes, artifacts, acceptance). No project specifics or class names are hardcoded in the runner.",
@@ -18,6 +19,20 @@
   "allow_degraded_review": false,
   "_allow_degraded_review": "When true AND no independent vendor is available, a fresh same-vendor reviewer runs and is durably stamped review_mode: degraded-same-vendor. When false, such a package is blocked: independent-review-unavailable.",
 
+  "ai_self_heal": true,
+  "_ai_self_heal": "Opt-in: after a missing/unbuildable-environment failure, run AI env-repair turn(s) (environment-only; source edits rejected) before degrading. Default false keeps validation fully deterministic.",
+
+  "ai_self_heal_attempts": 1,
+  "_ai_self_heal_attempts": "AI env-repair SHOTS per failure signature before giving up and falling back to deterministic degrade-and-defer. 1 = one shot (default); >1 retries. Guards against an endless / hours-long AI-heal loop on a structurally-unfixable environment — the resolution stays human-free.",
+
+  "env_degrade_after": 2,
+  "_env_degrade_after": "Environment-class failures tolerated (reworked) before DEGRADING validation to existence+scope and DEFERRING the full integration gate (recorded as a spec-decision). A timeout, or a signature whose AI-heal shots are spent, degrades at once.",
+  "env_reprobe_every": 10,
+  "_env_reprobe_every": "Speed knob for a systemically broken environment. Once a failure has degraded THIS run, skip the (doomed) harness for later packages and degrade them directly, re-probing with the real harness every Nth package to detect a recovered environment. Safe: a provisioning failure means the package's tests never ran anyway, so only the futile build is skipped. 0 (default) = always run the harness (no skipping); a value like 10 trades at most N-1 packages of recovery-detection lag for a large speedup.",
+
+  "harness_timeout_sec": 900,
+  "_harness_timeout_sec": "Timeout (seconds) for build/test VALIDATION — the infra harness + degraded fallback lanes. 0 = inherit turn_timeout_sec. Set lower so a doomed build or hang gives up sooner WITHOUT shortening agent turns.",
+
   "required_approvals": 2,
   "_required_approvals": "Consecutive approving reviews of the SAME validated candidate required before a package is finalized (default 1). With 2, a second independent reviewer runs after the first approves and finalize needs BOTH; any rework/block breaks the streak.",
 
@@ -28,23 +43,32 @@
   "upstream_runner_path": null,
   "_auto_upstream": "If the command center is missing, route to the configured upstream planning runner (upstream_runner_path) to produce a backlog, then resume. The runner NEVER infers a backlog from docs. Without upstream_runner_path this becomes a bounded needs-human escalation.",
 
-  "max_rework_iters": 20,
-  "_max_rework_iters": "K: rework attempts for one package before it is blocked and escalated (spec section 11).",
+  "max_rework_iters": 100,
+  "_max_rework_iters": "K: rework attempts for one package. With spec_feasibility_debate=true, reaching K queues terminal auto-resolve instead of halting; keep this high enough for advisory/override verification (spec_debate_after_rework + 2*spec_decision_verify_after is the minimum). With spec_feasibility_debate=false, on_rework_exhausted applies.",
 
   "on_rework_exhausted": "halt",
-  "_on_rework_exhausted": "At max_rework_iters: 'halt' (default) = block it AND stop the run as needs-human; 'block' = block it but keep other ready packages moving; 'retry' = never block (risks an unbounded loop).",
+  "_on_rework_exhausted": "Legacy behavior when spec_feasibility_debate=false. At max_rework_iters: 'halt' (default) = block it AND stop the run as needs-human; 'block' = block it but keep other ready packages moving; 'retry' = never block (risks an unbounded loop).",
 
   "consecutive_failure_factor": 2,
   "_consecutive_failure_factor": "Deadlock guard: escalate to needs-human after (factor x agent count) CONSECUTIVE turn FAILURES (timeout/stall, missing-tool, content-reject; quota-pause excluded). Default 2. Resets on any finalize. Also bounds per-candidate REVIEW-FAULT re-reviews (factor x reviewer-count). Distinct from max_rework_iters.",
 
   "oscillation_limit": 5,
-  "_oscillation_limit": "LAST-RESORT escalation: after this many UNRESOLVED review disagreements (a split the deliberation could NOT synthesize, falling back to a conservative rework) the package is blocked as 'review-disagreement' and escalated (both positions logged in spec-decisions.md). Resolved consensuses and ordinary reworks do NOT count. Default 5; 0 disables.",
+  "_oscillation_limit": "Review non-convergence threshold: after this many UNRESOLVED review disagreements (a split the deliberation could NOT synthesize, falling back to a conservative rework), spec_feasibility_debate=true records a terminal auto-resolve decision and adopts a deterministic resolution. Resolved consensuses and ordinary reworks do NOT count. Default 5; 0 disables.",
 
   "reviewer_consensus": true,
-  "_reviewer_consensus": "On a review SPLIT, run DELIBERATION: each reviewer sees the other's position and is urged to PROPOSE a concrete resolution and converge -- a synthesis honoring both requirements is usually possible. Consensus = a unanimous verdict OR a shared proposed_resolution; the agreed fix is recorded verbatim in spec-decisions.md and applied with a citing 'SPEC-DECISION <id>' source comment, then finalized. Needs >=2 reviewer agents. Set false to disable.",
+  "_reviewer_consensus": "On a review SPLIT, run DELIBERATION: each reviewer sees the other's position and is urged to PROPOSE a concrete resolution and converge -- a synthesis honoring both requirements is usually possible. Consensus = a unanimous verdict OR a shared proposed_resolution; the agreed fix is recorded verbatim in spec-decisions.md and applied with a citing 'SPEC-DECISION <id>' source comment, then re-reviewed (the applied diff goes through a fresh independent review) before finalizing. Needs >=2 reviewer agents. Set false to disable.",
 
   "deliberation_rounds": 2,
   "_deliberation_rounds": "Max deliberation rounds for reviewers to converge before a split falls back to a conservative rework. Default 2.",
+
+  "spec_feasibility_debate": true,
+  "_spec_feasibility_debate": "When a package is stuck because its spec is unrealistic (an infeasibility signature, spec_debate_after_rework stuck reworks on the same failure, or non-converging review), agents debate and record a spec-decision in spec-decisions.md. Decisions climb advisory -> override -> auto-resolve; the terminal rung self-resolves, so a package never escalates to a human and never livelocks to the rework cap. Set false to restore legacy rework-cap halt behavior.",
+
+  "spec_debate_after_rework": 3,
+  "_spec_debate_after_rework": "N stuck reworks on the SAME recurring failure that trigger the feasibility debate; infeasibility signatures trigger immediately. Keep below max_rework_iters.",
+
+  "spec_decision_verify_after": 2,
+  "_spec_decision_verify_after": "K: after a spec-decision is recorded, if the SAME failure recurs for this many more reworks, the decision is deemed ineffective and the package climbs a rung (advisory -> override -> auto-resolve). Failure matching uses a normalized signature, so version/path noise is ignored.",
 
   "turn_timeout_sec": 3600,
   "started_grace_sec": 300,
@@ -74,6 +98,7 @@
   "agents": [
     {
       "_comment": "OpenAI Codex (Pro). 'codex login' -> ChatGPT; never set OPENAI_API_KEY. Prompt piped via STDIN (trailing '-'); --skip-git-repo-check avoids the 'not a trusted directory' refusal. require_hash true. role_bias 'implementer'.",
+      "_ADJUST_cli_command": "This agent's CLI must be installed, on PATH, and logged in on a personal subscription. Do NOT set vendor API keys. Edit cli_command only if your binary name or flags differ. On Windows these are npm shims (.cmd/.ps1); the runner resolves and wraps them automatically.",
       "name": "codex", "vendor": "openai", "driver": "cli", "drop_box": ".codex-drop",
       "model_hint": "gpt-5.5-pro", "require_hash": true,
       "roles": ["implementer", "reviewer"], "role_bias": "implementer",
@@ -81,11 +106,13 @@
       "cli_cwd": "",
       "_skills_enabled": "Per-client skill prep for THIS agent: when true, sync this Codex client's mirror (.claude/skills -> .agents/skills) + run skill_audit.py if present, and point each of its turns at the matching language/domain skill. Set false to skip skills for just this client; omit to default to true.",
       "skills_enabled": true,
+      "_ADJUST_skills_root": "This local config pins skills_root to C:\\Personal\\Work. Change it only if this checkout moves, delete it to auto-discover by walking up from the project folder, or set skills_enabled=false to skip skills.",
       "_skills_root": "This client's authoritative skills root (the dir holding .agents/skills + AGENTS.md). Used as-is (discovery skipped); each turn is handed the EXACT path <skills_root>\\.agents\\skills\\<name>\\SKILL.md so Codex reads the right file instead of its default ~/.codex/skills. Omit to auto-discover by walking up from the project folder.",
       "skills_root": "C:\\Personal\\Work"
     },
     {
       "_comment": "Anthropic Claude Code (Max). 'claude login' with Max; never set ANTHROPIC_API_KEY. acceptEdits + explicit --allowedTools are REQUIRED or claude -p answers to stdout and never writes files. require_hash false. role_bias 'reviewer'. Review turns are shell-free; implementation turns get a narrow Bash(...) allowance -- tailor it to your project's toolchain.",
+      "_ADJUST_cli_command": "This agent's CLI must be installed, on PATH, and logged in on a personal subscription. Do NOT set vendor API keys. Edit cli_command only if your binary name or flags differ. On Windows these are npm shims (.cmd/.ps1); the runner resolves and wraps them automatically.",
       "_cli_command_by_role": "Per-role argv overrides: the 'reviewer' command drops Bash entirely (independent reasoning review); the 'implementer' command adds a narrow Bash(...) allowance so the agent can compile/reproduce when assigned implementation.",
       "name": "claude", "vendor": "anthropic", "driver": "cli", "drop_box": ".claude-drop",
       "model_hint": "claude-opus-4-8", "require_hash": false,
@@ -98,6 +125,7 @@
       "cli_cwd": "",
       "_skills_enabled": "Per-client skill prep for THIS agent: when true, point each of its turns at the matching language/domain skill. Set false to skip skills for just this client; omit to default to true.",
       "skills_enabled": true,
+      "_ADJUST_skills_root": "This local config pins skills_root to C:\\Personal\\Work. Change it only if this checkout moves, delete it to auto-discover by walking up from the project folder, or set skills_enabled=false to skip skills.",
       "_skills_root": "This client's authoritative skills root (the dir holding .claude/skills). Used as-is (discovery skipped); each turn is handed the EXACT path <skills_root>\\.claude\\skills\\<name>\\SKILL.md so Claude reads the right file. Omit to auto-discover by walking up from the project folder.",
       "skills_root": "C:\\Personal\\Work"
     }

@@ -74,16 +74,18 @@ def snapshot_tree(repo_root: str, dest_dir: str, ignore_names=None) -> str:
 
 
 def make_implementer_worktree(repo_root: str, work_dir: str, wp_id: str, ignore_names=None) -> str:
-    """Create an ephemeral worktree for an implementer turn under work_dir, named by package + ts."""
-    dest = os.path.join(work_dir, f"impl_{_safe(wp_id)}_{ts_compact()}")
+    """Create an ephemeral worktree for an implementer turn under work_dir. Named
+    `<ts>_<wp_id>_impl` — timestamp first (so work/ lists chronologically), role tag `impl` last."""
+    dest = os.path.join(work_dir, f"{ts_compact()}_{_safe(wp_id)}_impl")
     return snapshot_tree(repo_root, dest, ignore_names)
 
 
 def make_validation_checkout(repo_root: str, work_dir: str, wp_id: str,
                              overlay: Dict[str, bytes], ignore_names=None) -> str:
-    """Create a fresh checkout = canonical baseline + ONLY the harvested files overlaid. `overlay`
-    maps a destination relative path -> file bytes. Returns the checkout path."""
-    dest = os.path.join(work_dir, f"val_{_safe(wp_id)}_{ts_compact()}")
+    """Create a fresh checkout = canonical baseline + ONLY the harvested files overlaid. Named
+    `<ts>_<wp_id>_val` (same timestamp-first convention, role tag `val` last). `overlay` maps a
+    destination relative path -> file bytes. Returns the checkout path."""
+    dest = os.path.join(work_dir, f"{ts_compact()}_{_safe(wp_id)}_val")
     snapshot_tree(repo_root, dest, ignore_names)
     for rel, data in overlay.items():
         target = os.path.join(dest, *rel.split("/"))

@@ -8,12 +8,15 @@ still finalize).
 
 | level | extra inputs | what it demonstrates | validation |
 |-------|--------------|----------------------|------------|
-| **1 — command center only** | — | the minimum: a backlog of work packages and nothing else | infra-degraded (artifacts exist + scope + review) |
-| **2 — + docs** | `--docs` | a written spec the implementer follows and the reviewer judges against | infra-degraded |
+| **1 — command center only** | — | the minimum: a backlog of work packages and nothing else | infra-degraded (repo shape + scope + review; detected build lanes self-heal/skip if unrunnable) |
+| **2 — + docs** | `--docs` | a written spec the implementer follows and the reviewer judges against | infra-degraded plus spec-aware review |
 | **3 — + infra** | `--docs` + `--infra` + `--infra-descriptor` | a real **pytest** harness seeded into the build repo and run each turn | **full** (pytest) |
 
 All three build the same tiny `textkit` library (a `to_snake_case` converter and a `slugify` helper),
-so you can watch the SAME work get richer validation as you add inputs.
+so you can watch the SAME work get richer validation as you add inputs. The degraded examples still use
+the current runner behavior: manifests are scope-checked, reviewer approval is required, and any
+unrunnable local environment lane is reported as degraded/skipped rather than mistaken for a source
+failure.
 
 ## Layout
 

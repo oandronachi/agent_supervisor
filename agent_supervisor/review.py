@@ -148,8 +148,8 @@ def parse_verdict(review: Optional[dict], mode: str = MODE_CROSS_VENDOR) -> Revi
         reason=reason,
         artifact_ptr=(str(review["artifact_ptr"]).strip() if review.get("artifact_ptr") else None),
         clause_ptr=(str(review["clause_ptr"]).strip() if review.get("clause_ptr") else None),
-        notes=str(review.get("notes", ""))[:1000],
+        notes=str(review.get("notes", ""))[:8000],
         mode=mode,
         well_formed=well_formed,
-        proposed_resolution=str(review.get("proposed_resolution", "") or "").strip()[:600],
+        proposed_resolution=str(review.get("proposed_resolution", "") or "").strip()[:8000],
     )

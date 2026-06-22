@@ -113,7 +113,7 @@ def prep_skills(cfg, agent=None, notifier=None) -> SkillPrepResult:
             append_runlog(cfg.runlog_path, f"{utcnow()} | skills | {tag}sync-failed rc={code}")
             if notifier:
                 notifier.send("skill sync failed", out[-200:], "progress")
-            return SkillPrepResult("sync-failed", out[-500:], available, workspace=ws)
+            return SkillPrepResult("sync-failed", out[-8000:], available, workspace=ws)
         append_runlog(cfg.runlog_path, f"{utcnow()} | skills | {tag}synced .claude/skills -> .agents/skills")
     else:
         append_runlog(cfg.runlog_path, f"{utcnow()} | skills | {tag}no sync script; using existing mirror")
@@ -124,7 +124,7 @@ def prep_skills(cfg, agent=None, notifier=None) -> SkillPrepResult:
         code, out = _run([_python(), audit], ws, cfg.turn_timeout_sec)
         if code != 0:
             append_runlog(cfg.runlog_path, f"{utcnow()} | skills | {tag}audit-failed rc={code}")
-            return SkillPrepResult("audit-failed", out[-500:], available, workspace=ws)
+            return SkillPrepResult("audit-failed", out[-8000:], available, workspace=ws)
         append_runlog(cfg.runlog_path, f"{utcnow()} | skills | {tag}audit ok ({os.path.basename(audit)})")
 
     return SkillPrepResult("synced", f"{tag}{len(available)} skills available at {ws}",

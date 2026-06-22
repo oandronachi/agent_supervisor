@@ -158,6 +158,16 @@ def latest_status(ledgers_dir: str, wp_id: str) -> Optional[str]:
     return None
 
 
+def latest_block_reason(ledgers_dir: str, wp_id: str) -> Optional[str]:
+    """The reason recorded on the most recent `block` event for a package, or None. Used on resume to
+    decide whether a `blocked` package was blocked for a TRANSIENT/external condition (reviewer or agent
+    availability, quota) that should auto-requeue, vs. a genuine block that must stay put."""
+    for ev in reversed(read_events(ledgers_dir, wp_id)):
+        if ev.get("kind") == "block":
+            return ev.get("reason")
+    return None
+
+
 def latest_rework_iter(ledgers_dir: str, wp_id: str) -> int:
     """Count the rework rows in a package's ledger (= how many times it has been returned for
     rework). Used to enforce the K-iteration rework bound before a package is blocked and escalated."""

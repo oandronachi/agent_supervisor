@@ -2,8 +2,9 @@
 
 A tiny text-utilities library, built from the **command center alone**. No spec docs and no
 build/test harness are supplied, so the runner validates in **infra-degraded** mode: it confirms each
-declared artifact exists and stays in its declared scope, then relies on the reviewer — there is no
-compiler or test run. This is the smallest possible input to the tool.
+declared artifact exists, stays in its declared scope, and leaves the repo shape coherent, then relies
+on the reviewer. There is no compiler or test run because this example intentionally supplies no
+harness. This is the smallest possible input to the tool.
 
 ```wp
 id: TK-0010

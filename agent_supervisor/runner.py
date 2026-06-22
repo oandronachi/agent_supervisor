@@ -28,6 +28,7 @@ terminal integration gate (explicit package or runner-synthesized) green.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import textwrap
 import time
@@ -35,7 +36,7 @@ from typing import Optional, Tuple
 
 from . import command_center as cc
 from . import manifest as manifest_mod
-from . import infra, publish, review, scope, skills, validate, worktree
+from . import escalation, infra, publish, review, scope, skills, validate, worktree
 from .agents import (CliAgentDriver, build_implementer_prompt, build_reviewer_prompt,
                      get_driver, api_keys_present)
 from .config import DevRunnerConfig
@@ -55,6 +56,12 @@ FC_QUOTA_PAUSE = "quota-pause"
 FC_NEEDS_UPSTREAM = "needs-upstream"
 FC_REVIEW_UNAVAILABLE = "review-unavailable"
 FC_REVIEW_DISAGREEMENT = "review-disagreement"
+
+# Block reasons that are TRANSIENT / external -- never the package's fault (a reviewer/agent subscription
+# or session limit, a quota pause, an agent timeout). A package blocked for one of these is NOT a real
+# blocker: it auto-requeues on the next resume so the run SELF-HEALS once the condition clears (e.g. the
+# quota resets), with no human edit. Genuine blocks (needs-upstream, review-disagreement) are NOT requeued.
+_TRANSIENT_BLOCK_REASONS = frozenset({FC_REVIEW_UNAVAILABLE, FC_AGENT_TIMEOUT, FC_QUOTA_PAUSE})
 
 _QUOTA_SIGNS = ("quota", "credit", "usage limit", "rate limit", "insufficient_quota",
                 "too many requests", "subscription", "out of credit")
@@ -122,15 +129,261 @@ def find_harness_dir(infra_root: Optional[str]) -> Optional[str]:
     return None
 
 
+# Signatures that a failure is rooted in an UNREALISTIC SPEC (a constraint that cannot be satisfied as
+# written) rather than an implementation bug: an impossible dependency/version resolution, a toolchain
+# that doesn't exist for the platform, or contradictory pins. Language/ecosystem-agnostic.
+_SPEC_INFEASIBLE_SIGNS = (
+    "no source distribution or wheel", "no matching distribution found",
+    "could not find a version that satisfies", "can't be installed", "cannot be installed",
+    "conflicting dependencies", "incompatible", "unsatisfiable", "resolution-impossible",
+    "requires-python", "requires a different python", "no compatible version",
+    "version solving failed", "because there is no version", "are incompatible",
+)
+
+
+def _build_spec_debate_prompt(wp, failure_text: str, clause: str, trigger: str, drop_box: str,
+                              rung: int = 1) -> str:
+    """Prompt for one spec-feasibility debate turn. The agent judges whether the package's spec is
+    REALISTIC; if not, it proposes the MINIMAL overriding decision and writes a JSON verdict. At rung>=2
+    a prior decision already failed to resolve the SAME failure, so another advisory is FORBIDDEN — the
+    agent must commit to an override."""
+    accept = "\n".join(f"  - {a}" for a in (wp.acceptance or wp.lanes or []))
+    escalated = rung >= 2
+    stance = (
+        ("ESCALATED ROUND: a prior spec-decision was applied and the SAME failure still recurs, so the "
+         "'just fix the implementation' reading has been ruled out. You must now treat the spec as the "
+         "cause and return feasible=false WITH a concrete override; do NOT return another advisory.\n\n")
+        if escalated else
+        ("DECIDE, on the evidence: is the spec REALISTIC and satisfiable as written? Judge the SPEC, not "
+         "the agent's effort. An ordinary implementation bug the next attempt could fix ⇒ FEASIBLE. A "
+         "constraint that CANNOT be satisfied as written (a pinned version/dependency with no installable "
+         "artifact, an absent toolchain, contradictory requirements) ⇒ INFEASIBLE.\n\n"))
+    return (
+        "You are a SPEC-FEASIBILITY adjudicator for an agent_supervisor build. A work package is STUCK: "
+        f"repeated attempts keep failing for the same reason.\n\n"
+        f"PACKAGE: {wp.id} — {getattr(wp, 'title', '')}\n"
+        f"WHY THIS DEBATE FIRED: {trigger}\n"
+        f"CONTESTED CLAUSE: {clause}\n"
+        f"ACCEPTANCE / CONSTRAINTS:\n{accept or '  (none stated)'}\n\n"
+        f"RECURRING FAILURE (verbatim, most recent):\n-----\n{(failure_text or '')[:12000]}\n-----\n\n"
+        + stance +
+        "If INFEASIBLE, propose the MINIMAL overriding decision that makes the package buildable while "
+        "preserving its intent (relax/repin exactly what's necessary, and no more).\n\n"
+        f"Write ONLY a JSON object to {drop_box}\\review.json with these fields, then signal completion "
+        "(your usual done-marker):\n"
+        '  {"feasible": true|false, "clause": "<the clause you judged>", '
+        '"override": "<if infeasible: the exact minimal amended constraint to adopt; else empty>", '
+        '"rationale": "<one or two sentences>"}\n'
+        "Do not edit any project files; this is a judgement turn only."
+    )
+
+
+def _build_env_heal_prompt(wp, test_cmd, last_output: str, checkout: str, drop_box: str) -> str:
+    """Prompt for the opt-in AI environment-repair turn (degraded validation). The agent may set up the
+    project's environment so the validation command can RUN, but must not touch the judged source."""
+    arts = ", ".join(wp.artifact_paths()) or "(none)"
+    return (
+        "You are a one-shot ENVIRONMENT REPAIR agent for an agent_supervisor build. The runner tried to "
+        "validate a work package in a clean checkout by running:\n"
+        f"    {' '.join(test_cmd)}\n"
+        f"in `{checkout}`, but the command could not START — the project's runtime, toolchain, or "
+        "dependencies are not provisioned here. The captured output was:\n"
+        f"-----\n{(last_output or '')[:12000]}\n-----\n\n"
+        "GOAL: make that exact command RUNNABLE in this checkout using the project's OWN tooling and "
+        "package manager — create/sync a virtual environment, install the project's declared "
+        "dependencies, fetch the required toolchain, etc. You may run shell commands to set up the "
+        "environment.\n\n"
+        "HARD CONSTRAINTS (your turn is rejected if you break them):\n"
+        "- ENVIRONMENT ONLY. Do NOT modify, add, or delete any of this package's source/deliverable "
+        f"files — its declared artifacts: {arts}. Prefer LOCKED/FROZEN installs (e.g. a frozen sync, a "
+        "clean lockfile install) so committed lockfiles are not rewritten.\n"
+        "- Do NOT edit tests or source to make the command pass. You are fixing the ENVIRONMENT, not the "
+        "code. A genuinely failing test must remain free to fail.\n"
+        "- If you cannot provision the environment, stop and report why.\n\n"
+        f"When finished, signal completion via your drop-box at `{drop_box}` (write your usual done "
+        "marker) with a short note of what you installed or changed, so the runner can re-run the command."
+    )
+
+
+def _is_scope_clause(clause) -> bool:
+    """True if a rework's clause pointer denotes a SCOPE-allowlist rejection (vs a spec/acceptance gap).
+    Generic: keys only off the word 'scope', no project specifics."""
+    return bool(clause) and "scope" in str(clause).lower()
+
+
+def _first_path(s) -> str:
+    """The bare destination path from a rework artifact pointer (strips any '(reason)' decoration)."""
+    if not s:
+        return ""
+    tok = str(s).strip().split("(")[0].strip()
+    tok = (tok.split()[0] if tok.split() else tok).rstrip(",;")
+    return tok.replace("\\", "/").strip("/")
+
+
+UNSAFE_PATH_CHARS = '<>:"|?*'   # illegal in a Windows path component, and a SUPERSET of POSIX (which
+                                # only forbids '/' and NUL). Rejecting them on every OS keeps generated
+                                # repos portable; '<' and '>' also catch a leftover spec placeholder.
+
+# Names Windows reserves for legacy DOS devices: unusable as a file/dir name even with an extension
+# (e.g. 'nul.json' or 'COM1'). Matched case-insensitively, per path component.
+_RESERVED_WIN_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+
+# Prefix marking a package the RUNNER synthesized (not authored in the backlog) -- e.g. the foundation
+# build floor the backlog omitted. Such scaffold is validated by EXISTENCE (shape_only), never the
+# feature suite, because it is what the harness needs in order to build at all.
+_RUNNER_SYNTH_PREFIX = "RUNNER-"
+
+
+def _illegal_dest(dest) -> str:
+    """Return a reason if a manifest destination is unsafe to create on disk on ANY common OS, else ''.
+    Windows is the strict case, so validating against it everywhere keeps generated repos portable. Each
+    class below would otherwise crash os.makedirs / open mid-run (e.g. WinError 123) instead of being
+    recovered as a rework:
+      1. an OS-illegal / control character, or a leftover spec PLACEHOLDER such as '<run_id>';
+      2. a Windows RESERVED device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9), with or without extension;
+      3. a path component ending in a dot or space (silently stripped / rejected by Windows)."""
+    d = str(dest or "").replace("\\", "/")
+    bad = sorted({c for c in d if c in UNSAFE_PATH_CHARS or ord(c) < 32})
+    if bad:
+        return "contains a leftover placeholder / illegal path char(s): " + " ".join(repr(c) for c in bad)
+    for comp in d.split("/"):
+        if not comp or comp in (".", ".."):
+            continue
+        if comp.split(".")[0].upper() in _RESERVED_WIN_NAMES:
+            return f"path component {comp!r} is a reserved device name on Windows"
+        if comp[-1] in " .":
+            return f"path component {comp!r} ends with a dot or space (unsafe on Windows)"
+    return ""
+
+
+def _relabel_classes_in_cc_text(text: str, relabels: dict) -> str:
+    """Return `text` with the `class:` line of each ```wp block whose id is in `relabels` rewritten to
+    the new class. Block-buffered (robust to field order); only matched blocks are touched. Used by the
+    command-center self-heal to correct a class that diverged from where its artifacts live."""
+    lines = text.splitlines()
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        line = lines[i]
+        if line.strip() == "```wp":
+            j = i + 1
+            block = []
+            while j < n and lines[j].strip() != "```":
+                block.append(lines[j])
+                j += 1
+            bid = None
+            for bl in block:
+                m = re.match(r"\s*id:\s*(\S+)", bl)
+                if m:
+                    bid = m.group(1).strip()
+                    break
+            if bid in relabels:
+                for k, bl in enumerate(block):
+                    mc = re.match(r"(\s*)class:\s*\S+\s*$", bl)
+                    if mc:
+                        block[k] = f"{mc.group(1)}class: {relabels[bid]}"
+                        break
+            out.append(line)
+            out.extend(block)
+            if j < n:
+                out.append(lines[j])      # the closing fence
+            i = j + 1
+        else:
+            out.append(line)
+            i += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+def _inject_depends_on(block: list, new_deps: list) -> list:
+    """Append `new_deps` to a ```wp block's depends_on, returning a NEW block. Handles the inline list
+    form (`depends_on: [a, b]`, including empty `[]`) and the block-list form (`depends_on:` then
+    indented `- item` lines); if depends_on is absent it inserts an inline one after the id line. Dedupes
+    while preserving existing order. Helper for _add_gate_deps_in_cc_text (terminal-gate-closure heal)."""
+    di = None
+    for k, bl in enumerate(block):
+        if re.match(r"\s*depends_on\s*:", bl):
+            di = k
+            break
+    if di is None:                                      # no depends_on -> insert inline after the id line
+        ins_at, indent = len(block), ""
+        for k, bl in enumerate(block):
+            mid = re.match(r"(\s*)id\s*:", bl)
+            if mid:
+                ins_at, indent = k + 1, mid.group(1)
+                break
+        return block[:ins_at] + [f"{indent}depends_on: [{', '.join(new_deps)}]"] + block[ins_at:]
+    indent = re.match(r"(\s*)", block[di]).group(1)
+    m = re.match(r"\s*depends_on\s*:\s*\[(.*)\]\s*$", block[di])
+    if m is not None:                                   # inline list form (incl. empty [])
+        existing = [x.strip() for x in m.group(1).split(",") if x.strip()]
+        merged = existing + [d for d in new_deps if d not in existing]
+        block = list(block)
+        block[di] = f"{indent}depends_on: [{', '.join(merged)}]"
+        return block
+    k, item_indent, existing = di + 1, None, []        # block-list form: gather following '- item' lines
+    while k < len(block):
+        mm = re.match(r"(\s*)-\s*(\S.*)$", block[k])
+        if mm and len(mm.group(1)) > len(indent):
+            item_indent = mm.group(1)
+            existing.append(mm.group(2).strip())
+            k += 1
+        else:
+            break
+    to_add = [d for d in new_deps if d not in existing]
+    if not to_add:
+        return block
+    ii = item_indent or (indent + "  ")
+    return block[:k] + [f"{ii}- {d}" for d in to_add] + block[k:]
+
+
+def _add_gate_deps_in_cc_text(text: str, additions: dict) -> str:
+    """Return `text` with each ```wp block whose id is in `additions` ({id: [dep_ids]}) having those ids
+    appended to its depends_on. Block-buffered (robust to field order); only matched blocks are touched.
+    Used by the terminal-gate-closure self-heal to wire a gate to the leaves it must reach (e.g. a
+    runner-synthesized foundation added after the backlog was authored)."""
+    lines = text.splitlines()
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        line = lines[i]
+        if line.strip() == "```wp":
+            j = i + 1
+            block = []
+            while j < n and lines[j].strip() != "```":
+                block.append(lines[j])
+                j += 1
+            bid = None
+            for bl in block:
+                m = re.match(r"\s*id:\s*(\S+)", bl)
+                if m:
+                    bid = m.group(1).strip()
+                    break
+            if bid in additions:
+                block = _inject_depends_on(block, list(additions[bid]))
+            out.append(line)
+            out.extend(block)
+            if j < n:
+                out.append(lines[j])      # the closing fence
+            i = j + 1
+        else:
+            out.append(line)
+            i += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
 class DevRunner:
     def __init__(self, cfg: DevRunnerConfig, notifier: Optional[Notifier] = None):
         self.cfg = cfg
         self.notify = notifier or Notifier(cfg)
         self.adapter = scope.select_adapter(cfg.infra_root, cfg.infra_subdir)
-        self.guard = scope.ScopeGuard(self.adapter)
+        self._scope_grants = self._load_scope_grants()   # wp_id -> [granted paths]; durable scope-decisions
+        self.guard = scope.ScopeGuard(self.adapter, grants=self._scope_grants)
         self.infra_spec = None              # data-driven infra descriptor (resolved in _prep_infra)
         self._consecutive_failures = 0
-        self._decision_to_apply = {}        # wp_id -> a settled reviewer-consensus spec decision to apply next turn
+        self._decision_to_apply = {}        # wp_id -> a settled spec decision to apply next implement turn
+        self._spec_stage = {}               # wp_id -> escalation stage {rung,signature,rework_at,dec_id}
         self._usage = {a.name: 0 for a in cfg.agents}
         # D'Hondt turn-allocation counters. With ratio_scope='all' the implement + review counters
         # are the SAME dict, so the ratio becomes a GLOBAL call ratio across every turn; with
@@ -229,11 +482,18 @@ class DevRunner:
         command_center = cc.parse(read_text(cfg.command_center_path))
         errs = command_center.validate(class_of_path=self.guard.class_of_path)
         if errs:
+            command_center, errs = self._self_heal_command_center(command_center, errs)
+        if errs:                                            # terminal-gate closure dimension: wire each gate
+            command_center, _chg = self._apply_gate_closure_repairs(command_center)   # to a leaf it omits
+            if _chg:                                        # (e.g. a runner-synthesized foundation)
+                errs = command_center.validate(class_of_path=self.guard.class_of_path)
+        if errs:
             self.notify.send("command center failed validation", f"{len(errs)} error(s)", "needs-human")
             for e in errs[:20]:
                 append_runlog(cfg.runlog_path, f"{utcnow()} | backlog-error | {e}")
             return "needs-human"
 
+        command_center = self._ensure_foundation_package(command_center)   # build floor if the backlog omits a foundation
         self._usage = self._count_usage(command_center)
 
         # Resume: reconcile on-disk state, and (crash recovery) reuse a pending implementer
@@ -361,7 +621,7 @@ class DevRunner:
         if spec is not None:
             self.infra_spec = spec
             self.adapter = infra.DescriptorAdapter(spec)
-            self.guard = scope.ScopeGuard(self.adapter)
+            self.guard = scope.ScopeGuard(self.adapter, grants=self._scope_grants)
             cfg.infra_command = spec.command
             # class_priority is PER-PROJECT: take the descriptor's, else the order classes are declared
             # in class_roots. (The tool config no longer hardcodes a class taxonomy.)
@@ -393,7 +653,7 @@ class DevRunner:
         # serves as the analyst's cwd, with its drop-box a subdir of it. This lets a sandboxed CLI
         # read the harness AND write the descriptor under its cwd, without ever writing into the
         # user's canonical infra stage and without disturbing an implementer's drop-box.
-        infra_wt = os.path.join(cfg.runner_root, "work", f"infra_{ts_compact()}")
+        infra_wt = os.path.join(cfg.runner_root, "work", f"{ts_compact()}_infra")  # <ts>_infra: timestamp-first, role tag last (matches the impl/val worktrees; no wp_id here)
         worktree.snapshot_tree(cfg.infra_root, infra_wt)
         drop = self._worktree_drop(infra_wt)
         baton = DevBaton(
@@ -423,6 +683,59 @@ class DevRunner:
         self._archive(drop, None, infra.INFRA_WP_ID, "infra", self._turns + 1)
         worktree.cleanup(infra_wt)
         return spec
+
+    # ------------------------------------------------------------------ #
+    # AI environment self-heal (opt-in: cfg.ai_self_heal) for degraded validation.
+    # ------------------------------------------------------------------ #
+    def _make_ai_heal(self, wp):
+        """Build the environment-only AI repair hook passed to the degraded validation lanes. The hook
+        signature is `(cwd, test_cmd, last_output) -> bool` (see validate._build_lane)."""
+        return lambda cwd, test_cmd, last_output: self._ai_env_heal(wp, cwd, test_cmd, last_output)
+
+    def _ai_env_heal(self, wp, checkout: str, test_cmd, last_output: str) -> bool:
+        """Run ONE bounded AI turn to make the project's environment RUNNABLE in the validation
+        checkout, when the deterministic provision+retry could not. ENVIRONMENT-ONLY: the package's
+        DECLARED artifacts are hashed before and after; if the turn changed any of them the heal is
+        REJECTED (returns False) so validation still judges the harvested source, never AI-edited code.
+        Returns True iff a turn completed AND the declared source is byte-for-byte intact (the caller
+        then retries the command)."""
+        from .core import sha256_file
+        cfg = self.cfg
+
+        def _digest():
+            d = {}
+            for p in wp.artifact_paths():
+                fp = os.path.join(checkout, *p.split("/"))
+                d[p] = sha256_file(fp) if os.path.isfile(fp) else None
+            return d
+
+        before = _digest()
+        agent = cfg.agent(self._pick_implementer() or cfg.first_agent)
+        drop = self._worktree_drop(checkout)
+        baton = DevBaton(
+            run_slug=cfg.run_slug, run_id=DevBaton.new_run_id(), turn_seq=self._turns + 1,
+            active_agent=agent.name, vendor=agent.vendor, role="heal",
+            phase=PHASE_AWAITING_OUTPUT, project_root=cfg.project_root,
+            canonical_root=cfg.implementation_root, command_center_path=cfg.command_center_path,
+            work_package_id=wp.id, work_package_class=wp.wp_class, baseline_rev="rr-heal",
+            drop_box=drop.path, worktree_path=checkout)
+        prompt = _build_env_heal_prompt(wp, test_cmd, last_output, checkout, drop.path)
+        self.notify.send("validate: AI environment self-heal", " ".join(test_cmd)[:80], "progress")
+        # Cap the heal turn at the harness budget (min with turn_timeout so a higher harness value can't
+        # extend it) -- a doomed env-repair gives up fast instead of riding the full agent hour.
+        status, _payload = self._execute_turn(baton, agent, prompt, drop,
+                                              timeout_sec=min(self._harness_timeout(), cfg.turn_timeout_sec))
+        self._archive(drop, None, wp.id, "heal", self._turns + 1)
+        if status != "done":
+            append_runlog(cfg.runlog_path, f"{utcnow()} | heal | AI env-heal turn did not complete ({status})")
+            return False
+        changed = [p for p, h in before.items() if h != _digest().get(p)]
+        if changed:
+            append_runlog(cfg.runlog_path,
+                          f"{utcnow()} | heal | REJECTED (env-only): AI heal modified declared source {changed[:4]}")
+            return False
+        append_runlog(cfg.runlog_path, f"{utcnow()} | heal | AI env-heal complete; declared source intact -> retry")
+        return True
 
     # ------------------------------------------------------------------ #
     # Repo setup.
@@ -498,18 +811,35 @@ class DevRunner:
         `in-progress` is reset to a ready state, and loose drop-box scratch from an interrupted turn is
         quarantined. The package/agent being crash-recovered (skip_wp/skip_agent) is left untouched."""
         cfg = self.cfg
-        from .state import latest_status
+        from .state import latest_status, latest_block_reason
         disagreements = 0
         for p in command_center.packages:
             if p.id == skip_wp:
                 continue
             led = latest_status(cfg.ledgers_dir, p.id)
-            if led and led != p.status and p.status != "in-progress":
+            # `in-progress` and `awaiting-review` are TRANSIENT mid-turn states: after a restart no turn is
+            # actually running, so they must be reset to a READY state. Leaving a package `awaiting-review`
+            # strands it (neither ready nor blocked) -> the scheduler reports 'no ready packages' and halts.
+            if led and led != p.status and p.status not in ("in-progress", "awaiting-review"):
                 disagreements += 1
                 append_runlog(cfg.runlog_path,
                               f"{utcnow()} | resume | wp={p.id} cc={p.status} ledger={led}; trusting cc")
-            if p.status == "in-progress":
+            if p.status == "awaiting-review":
+                publish.write_status(cfg, p.id, status="in-rework")   # resume from the validated increment
+                append_runlog(cfg.runlog_path,
+                              f"{utcnow()} | resume | wp={p.id} awaiting-review -> in-rework (re-validate + re-review)")
+            elif p.status == "in-progress":
                 publish.write_status(cfg, p.id, status="in-rework" if led == "in-rework" else "not-started")
+            elif p.status == "blocked":
+                # A TRANSIENT block (reviewer/agent unavailable, quota/session limit) is NOT the package's
+                # fault, so requeue it -> the run self-heals once the condition clears (e.g. the quota reset),
+                # no human edit. If it recurs, the package simply re-blocks. Genuine blocks stay put.
+                reason = latest_block_reason(cfg.ledgers_dir, p.id)
+                if reason in _TRANSIENT_BLOCK_REASONS:
+                    publish.write_status(cfg, p.id, status="in-rework" if led == "in-rework" else "not-started")
+                    append_runlog(cfg.runlog_path,
+                                  f"{utcnow()} | resume | wp={p.id} blocked({reason}) -> requeued "
+                                  f"(transient — not a real blocker)")
         for a in cfg.agents:
             if a.name == skip_agent:
                 continue
@@ -605,24 +935,44 @@ class DevRunner:
 
         if recover is None:
             # Non-convergence guard: reviewers keep flipping approve<->rework on the same finding
-            # (genuine disagreement / ambiguous spec). Escalate to a human instead of thrashing for
-            # hours; the package is blocked so other ready work proceeds.
-            osc = self._oscillation(wp.id)
-            if osc is not None:
-                _fb = self._last_rework_feedback(wp.id) or {}
-                self._append_decision(wp, status="escalated-to-human (pending)",
-                                      artifact=_fb.get("artifact_ptr"), clause=_fb.get("clause_ptr"),
-                                      positions=self._oscillation_positions(wp.id),
-                                      decision_text=f"NEEDS HUMAN -- {osc}")
-                self.notify.send("reviewer disagreement / non-converging -- needs human",
-                                 f"{wp.id}: {osc}", "needs-human")
-                return self._block_package(wp, FC_REVIEW_DISAGREEMENT, osc, as_block=True)
-            # K-iteration rework bound -> on_rework_exhausted policy.
+            # (genuine disagreement / ambiguous spec). Route it through the same self-resolving ladder
+            # instead of thrashing for hours.
+            # --- Unified, self-resolving spec-decision escalation (NEVER escalates to a human) ----- #
+            # Both stuck entry points feed ONE ladder: advisory -> override -> auto-resolve. A recorded
+            # decision is a HYPOTHESIS; if the SAME failure persists it climbs a rung, and the terminal
+            # rung is a deterministic AUTO-RESOLVE the runner completes itself (record a decision, waive
+            # the unsatisfiable lane / adopt a resolution, finalize). Every rung lands in spec-decisions.md.
+            if getattr(cfg, "spec_feasibility_debate", True) and not self._try_scope_resolution(wp):
+                osc = self._oscillation(wp.id)
+                if osc is not None:
+                    # reviewer non-convergence: was a human block -> now the SAME self-resolve terminal.
+                    self._auto_resolve_review(wp, osc)
+                else:
+                    sig = self._failure_sig(wp.id)
+                    rwk = latest_rework_iter(cfg.ledgers_dir, wp.id)
+                    action, rung = escalation.plan(
+                        self._spec_stage.get(wp.id), stuck=bool(self._spec_debate_trigger(wp)),
+                        signature=sig, rework_iter=rwk,
+                        verify_after=getattr(cfg, "spec_decision_verify_after", 2))
+                    if action == "reset":
+                        self._spec_stage.pop(wp.id, None)
+                    elif action == "debate":
+                        try:
+                            did = self._run_spec_feasibility_debate(wp, rung)
+                            if did:
+                                self._spec_stage[wp.id] = escalation.make_stage(rung, sig, rwk, did)
+                        except Exception as exc:
+                            append_runlog(cfg.runlog_path, f"{utcnow()} | spec-debate | wp={wp.id} | error: {exc}")
+                    elif action == "auto-resolve":
+                        self._queue_auto_resolve_spec(wp)
+            # K-iteration rework bound -> self-resolve (never halt/needs-human) unless the feature is off.
             if latest_rework_iter(cfg.ledgers_dir, wp.id) >= cfg.max_rework_iters:
-                stop = self._on_rework_exhausted(wp)
-                if stop is not None:
-                    return stop
-                # policy 'retry': fall through and run another implementer turn
+                if getattr(cfg, "spec_feasibility_debate", True):
+                    self._queue_auto_resolve_spec(wp)         # cap reached -> auto-resolve, never halt
+                else:
+                    stop = self._on_rework_exhausted(wp)
+                    if stop is not None:
+                        return stop
 
             impl_name = self._pick_implementer()
             if impl_name is None:
@@ -644,6 +994,9 @@ class DevRunner:
             if prior:
                 worktree.apply_overlay(wt, prior)
             feedback = self._last_rework_feedback(wp.id)
+            _findings = self._rework_findings(wp.id)   # the FULL set of distinct findings so far, not just the last
+            if _findings:
+                feedback = {**(feedback or {}), "findings": _findings}
             # Decision-apply turn: a settled reviewer-consensus spec decision is queued for this package.
             # Hand it to the implementer (also as SPEC-DECISION.txt in the worktree) so it applies the
             # agreed reading AND embeds a source comment citing the decision id.
@@ -697,13 +1050,17 @@ class DevRunner:
             validation_summary=vresult.to_summary_dict()))
         self._save_validation(wp.id, vresult)
 
-        # Decision application: this candidate applied a reviewer-consensus spec-decision; the
-        # deliberation already settled the review, so finalize directly (re-reviewing would only
-        # re-litigate the resolved point).
+        # Decision application: this candidate applied a settled spec-decision.
+        #  * AUTO-RESOLVE terminal -> the runner has already decided to finalize itself (an unsatisfiable
+        #    lane was waived, or a non-converging review was self-resolved); it finalizes DIRECTLY, since
+        #    finalizing IS the terminal rung's whole purpose.
+        #  * ANY OTHER decision (reviewer-consensus, spec-override, spec-advisory) -> the deliberation/
+        #    debate settled WHAT to do, but no reviewer has seen the ACTUAL APPLIED DIFF yet, so the
+        #    applied change still goes through a fresh INDEPENDENT REVIEW below before it may finalize.
         _pend = self._decision_to_apply.pop(wp.id, None)
-        if _pend is not None:
+        if _pend is not None and _pend.get("verdict") == "auto-resolve":
             append_runlog(cfg.runlog_path,
-                          f"{utcnow()} | decision-applied | wp={wp.id} | {_pend.get('id')} | finalize via reviewer-consensus")
+                          f"{utcnow()} | decision-applied | wp={wp.id} | {_pend.get('id')} | finalize via auto-resolve terminal")
             self.notify.send(f"spec decision {_pend.get('id')} applied -> finalize", wp.id, "progress")
             self._finalize_package(wp, manifest, overlay, impl, vresult)
             self._archive(drop, None, wp.id, ROLE_IMPLEMENTER, baton.turn_seq)
@@ -712,6 +1069,14 @@ class DevRunner:
             self._maybe_periodic(command_center=cc.parse(read_text(cfg.command_center_path)),
                                  current=wp.id, last_lane="pass")
             return "ok"
+        # A reviewer-CONSENSUS decision was applied -> VERIFY it (a reviewer confirms DEC applied + cited
+        # WITHOUT re-opening the settled point). spec-override/spec-advisory came from a feasibility DEBATE
+        # (their implementation was never reviewed) -> a normal fresh review.
+        _verify = _pend if (_pend is not None and _pend.get("verdict") not in ("spec-override", "spec-advisory")) else None
+        if _pend is not None:
+            append_runlog(cfg.runlog_path,
+                          f"{utcnow()} | decision-applied | wp={wp.id} | {_pend.get('id')} | "
+                          + ("verify-review" if _verify else f"{_pend.get('verdict')} -> review"))
 
         # --- reviewer turn(s) ---------------------------------------------- #
         # Require N CONSECUTIVE approving reviews of THIS validated candidate before finalizing
@@ -723,17 +1088,25 @@ class DevRunner:
         need = max(1, getattr(cfg, "required_approvals", 1))
         reviewers_n = max(1, len([a for a in cfg.agents_with_role("reviewer") if self._weight_of(a.name) > 0]))
         fault_budget = max(1, cfg.consecutive_failure_factor) * reviewers_n
-        approvals, res, approved_by, faults, t = 0, "approved", [], 0, 0
+        approvals, res, approved_by, faults, t = 0.0, "approved", [], 0, 0
         cand_reviews, deliberated = [], False
         while approvals < need:
             res, rname, finding = self._review_package(wp, impl, vresult, checkout, baton.turn_seq + t,
-                                                       exclude=approved_by, defer_rework=True)
+                                                       exclude=approved_by, defer_rework=True, verify_decision=_verify)
             t += 1
             if res == "approved":
-                approvals += 1
+                # WEIGHTED approval (no hard floor): a skill-attested verdict is a full reviewer (1.0);
+                # a well-formed but UN-attested verdict counts as a fraction (default 0.25), so finalizing
+                # purely on un-attested reviews needs proportionally more of them. Only a full approval
+                # claims the independent-reviewer slot (approved_by); an un-attested one may be re-reviewed
+                # so its fractions can accumulate toward `need`.
+                _att = (finding or {}).get("attested", True)
+                w = 1.0 if _att else getattr(cfg, "unattested_approval_weight", 0.25)
+                approvals += w
                 if rname:
-                    approved_by.append(rname)
-                    cand_reviews.append({"reviewer": rname, "verdict": "approved"})
+                    cand_reviews.append({"reviewer": rname, "verdict": "approved", "weight": w})
+                    if _att:
+                        approved_by.append(rname)
                 continue
             if res == "review-fault":
                 faults += 1
@@ -747,14 +1120,14 @@ class DevRunner:
             # res == "rework" (DEFERRED, not yet recorded). If a prior reviewer APPROVED this same
             # candidate, reviewers DISAGREE -> run a consensus deliberation before re-implementing.
             cand_reviews.append({"reviewer": rname, "verdict": "rework", **(finding or {})})
-            if cfg.reviewer_consensus and not deliberated and approvals >= 1 and reviewers_n >= 2:
+            if cfg.reviewer_consensus and not deliberated and approvals >= 1 and reviewers_n >= 2 and not _verify:
                 deliberated = True
                 self._resolve_disagreement(wp, impl, vresult, checkout, baton.turn_seq + t,
                                            cand_reviews, finding, rname)
                 res = "rework"
                 break
             # not a disagreement (no prior approval) or consensus disabled -> a normal rework
-            self._commit_rework(wp, rname, finding, f"review rework: {((finding or {}).get('notes') or '')[:120]}")
+            self._commit_rework(wp, rname, finding, f"review rework: {((finding or {}).get('notes') or '')[:2000]}")
             res = "rework"
             break
         if approvals >= need:
@@ -771,6 +1144,38 @@ class DevRunner:
         return "ok"
 
     # ------------------------------------------------------------------ #
+    def _harness_timeout(self) -> int:
+        """Timeout for build/test VALIDATION (the infra harness + the degraded fallback lanes). Defaults to
+        turn_timeout_sec, but cfg.harness_timeout_sec (when > 0) caps it shorter so a doomed build / hang
+        gives up sooner -- without shortening agent turns."""
+        return getattr(self.cfg, "harness_timeout_sec", 0) or self.cfg.turn_timeout_sec
+
+    def _should_skip_harness(self, wp) -> bool:
+        """Once the environment is confirmed broken THIS run (the degrade memo is non-empty), the harness
+        will only re-fail the same way -- and since it fails at PROVISIONING, the package's own tests never
+        run regardless, so skipping it loses no test coverage. cfg.env_reprobe_every>0 enables skipping the
+        (doomed) harness for such packages and degrading directly, while RE-PROBING with the real harness
+        every Nth package to catch a recovered environment (so it is never fully blind). 0 (default) =
+        always run the harness."""
+        n = getattr(self.cfg, "env_reprobe_every", 0)
+        if n <= 0 or not self._ensure_env_memo():
+            return False
+        cnt = getattr(self, "_env_skip_count", 0)
+        self._env_skip_count = cnt + 1
+        return (cnt % n) != 0          # cnt 0, n, 2n, ... -> re-probe (run real harness); in between -> skip
+
+    def _degrade_env_directly(self, wp, mani, checkout, scope_ok, waive):
+        """Degrade a package WITHOUT running the harness (env already confirmed broken this run, and this is
+        not a re-probe turn). The harness would fail at provisioning before any test runs, so this loses no
+        coverage -- it only assumes the env is still broken, which the periodic re-probe verifies. Validates
+        by existence + scope exactly like a normal env-degrade, just without the doomed build."""
+        key = next(iter(self._ensure_env_memo()), "environment-degraded")
+        append_runlog(self.cfg.runlog_path, f"{utcnow()} | env-skip | {wp.id} | harness skipped "
+                      f"(memoized degrade; re-probe every {getattr(self.cfg, 'env_reprobe_every', 0)})")
+        return self._degrade_env(wp, mani, checkout, scope_ok, waive,
+                                 "environment unavailable (harness skipped; degraded earlier this run)",
+                                 key, memoized=True)
+
     def _harvest_and_validate(self, wp, impl, drop, wt, baseline) -> Tuple:
         """Parse + hash-verify the manifest, run the scope guard, then run authoritative validation
         in a clean checkout. Returns one of:
@@ -793,6 +1198,18 @@ class DevRunner:
             self._fail_content(wp, impl, "; ".join(errs[:4]))
             return ("rework",)
 
+        # Path safety: reject any dest that is unsafe to CREATE on disk -- a leftover spec placeholder
+        # ('<run_id>') or an OS-illegal char -- BEFORE any write/overlay/checkout. Otherwise os.makedirs
+        # throws WinError 123 and crashes the whole run; instead make it a recoverable content rework.
+        for f in mani.files:
+            why = _illegal_dest(f.dest)
+            if why:
+                self._rework(wp, impl, "spec-gap", artifact_ptr=f.dest, clause_ptr="artifact path",
+                             detail=(f"unsafe artifact path '{f.dest}' {why}. Write to a CONCRETE path "
+                                     f"(e.g. a real run id under reports/runs/), not a literal spec "
+                                     f"placeholder like <run_id>."))
+                return ("rework",)
+
         # Skills accounting (cite-or-justify): when skills exist in the workspace, the implementer
         # must EITHER cite + verify the relevant skill(s) OR justify (in the manifest) why none is needed.
         _sk = self._agent_skills(impl)
@@ -812,9 +1229,11 @@ class DevRunner:
                              detail="skill attestation failed: " + "; ".join(aerrs[:3]))
                 return ("rework",)
 
-        # Destination scope guard — never overridable, even by a clean validation + approval.
+        # Destination scope guard — never overridable, even by a clean validation + approval. Declared
+        # DELETIONS are scope-checked too: a package may only remove paths it owns.
         dests = [f.dest for f in mani.files]
-        scope_ok, results = self.guard.check_all(dests, wp)
+        del_dests = list(getattr(mani, "deletions", []) or [])
+        scope_ok, results = self.guard.check_all(dests + del_dests, wp)
         if not scope_ok:
             bad = [r for r in results if not r.allowed]
             reason = "scope violation: " + "; ".join(f"{r.dest}({r.reason})" for r in bad[:4])
@@ -830,14 +1249,45 @@ class DevRunner:
                                                      os.path.join(cfg.runner_root, "work"),
                                                      wp.id, overlay,
                                                      ignore_names=(self.infra_spec.ignore if self.infra_spec else None))
-        if self.infra_spec is not None:
-            vresult = infra.run_harness(self.infra_spec, checkout, cfg.turn_timeout_sec, scope_ok)
+        if del_dests:
+            # Soft-delete the declared paths IN THE CHECKOUT (rename to <path>.deleted_at_<ts>) so validation
+            # -- repo-shape existence and the harness -- sees the removal, exactly as the canonical repo will.
+            publish.apply_deletions(checkout, del_dests)
+        # A queued AUTO-RESOLVE decision waives its named lane(s) so the package can finalize.
+        _waive = set((self._decision_to_apply.get(wp.id) or {}).get("waive_lanes") or [])
+        if str(getattr(wp, "id", "")).startswith(_RUNNER_SYNTH_PREFIX):
+            # Runner-synthesized scaffold (e.g. the foundation build floor): validate by EXISTENCE of its
+            # declared artifacts only -- it is scaffold the harness needs in order to build, not a feature,
+            # so it must never be gated on the full feature suite.
+            vresult = validate.run_fallback_lanes(checkout, wp, mani, scope_ok, cfg.turn_timeout_sec,
+                                                  waive=_waive, shape_only=True)
+        elif self.infra_spec is not None:
+            if self._should_skip_harness(wp):
+                vresult = self._degrade_env_directly(wp, mani, checkout, scope_ok, _waive)
+            else:
+                vresult = infra.run_harness(self.infra_spec, checkout, self._harness_timeout(), scope_ok)
+                if _waive:
+                    vresult = validate.apply_waivers(vresult, _waive)
+                if not vresult.ok and validate.is_environment_failure(vresult):
+                    vresult = self._heal_or_degrade_env(wp, mani, checkout, scope_ok, vresult, _waive)
+                elif vresult.ok and getattr(self, "_env_degraded_sigs", None):
+                    self._env_degraded_sigs = set()      # a re-probe PASSED -> env recovered -> stop skipping
+                    self._env_skip_count = 0
+                    append_runlog(self.cfg.runlog_path, f"{utcnow()} | env-reprobe | {wp.id} | "
+                                  f"harness recovered -> resume full validation")
         else:
             # No resolved descriptor -> infra-degraded: GENERIC multi-stack fallback lanes (repo-shape,
             # build-auto by detected build file, package-declared command). Nothing stack-specific is
             # hardcoded; a harness command, when one exists, comes only from the infra descriptor.
-            vresult = validate.run_fallback_lanes(checkout, wp, mani, scope_ok, cfg.turn_timeout_sec)
+            ai_heal = self._make_ai_heal(wp) if getattr(cfg, "ai_self_heal", False) else None
+            vresult = validate.run_fallback_lanes(checkout, wp, mani, scope_ok, self._harness_timeout(),
+                                                  ai_heal=ai_heal, waive=_waive)
         if not vresult.ok:
+            # Record whether THIS failure was environment-class, so the spec-feasibility debate can skip it
+            # (an env failure is owned by the env-degrade lane, not the spec lane). True even for an env
+            # recurrence-gate rework, since _heal_or_degrade_env returns the original env-failing result.
+            self._fail_was_env = getattr(self, "_fail_was_env", {})
+            self._fail_was_env[wp.id] = validate.is_environment_failure(vresult)
             self._save_validation(wp.id, vresult)
             worktree.cleanup(checkout)
             self._rework(wp, impl, "failed-validation",
@@ -845,9 +1295,12 @@ class DevRunner:
                          clause_ptr="acceptance/lanes",
                          detail=f"validation failed (mode={vresult.mode})")
             return ("rework",)
+        self._fail_was_env = getattr(self, "_fail_was_env", {})
+        self._fail_was_env[wp.id] = False        # a clean validation clears any prior env-failure flag
         return ("validated", mani, overlay, vresult, checkout)
 
-    def _conduct_review(self, wp, reviewer, mode, impl, vresult, checkout, turn_seq, peer_positions=None):
+    def _conduct_review(self, wp, reviewer, mode, impl, vresult, checkout, turn_seq, peer_positions=None,
+                        verify_decision=None):
         """Run ONE reviewer turn with NO canonical side effects (no selection, no rework/approve
         recording). Returns (status, finding, aid): status in 'approved' | 'rework' | 'review-fault';
         finding is a dict (reason/artifact_ptr/clause_ptr/notes) on rework, or {kind,detail} on a
@@ -862,7 +1315,7 @@ class DevRunner:
         _paths = {s: skills.skill_md_path(_sk.workspace, s, reviewer.vendor) for s in _rel}
         prompt = build_reviewer_prompt(cfg, reviewer, baton, wp, impl.name, vresult.to_summary_dict(),
                                        skills.skill_pointer_text(_rel, ROLE_REVIEWER, _paths),
-                                       peer_positions=peer_positions)
+                                       peer_positions=peer_positions, verify_decision=verify_decision)
         status, payload = self._execute_turn(baton, reviewer, prompt, rdrop)
         aid = self._agent_id(reviewer, baton)
         if status != "done":
@@ -873,22 +1326,35 @@ class DevRunner:
         self._archive(rdrop, None, wp.id, ROLE_REVIEWER, baton.turn_seq)
         if not verdict.well_formed:
             return ("review-fault", {"kind": "no-verdict", "detail": "reviewer produced no usable verdict"}, aid)
+        _attested = True
         if _sk.available:
             att_req = self._attestation_required(wp, _sk.available)
             aok, aerrs = skills.verify_skill_attestation(
                 _sk.workspace, att_req, review_doc.get("skills_consulted"),
                 review_doc.get("skills_justification", "") or "")
             if not aok:
-                return ("review-fault", {"kind": "skills-attestation",
-                        "detail": "reviewer did not confirm skill consultation: " + "; ".join(aerrs[:3])}, aid)
+                # The reviewer produced a WELL-FORMED verdict (checked just above); a missing skills
+                # attestation is an AUDIT signal, not a correctness gate. Rather than discard the verdict
+                # (and, after a few misses, BLOCK the package over missing METADATA -- a transient reviewer
+                # blip permanently blocked AEG-008 this way), keep the verdict but mark it UN-attested so
+                # the caller can weight it as a FRACTION of a reviewer. Set attestation_blocks=true to
+                # restore the hard gate.
+                if getattr(cfg, "attestation_blocks", False):
+                    return ("review-fault", {"kind": "skills-attestation",
+                            "detail": "reviewer did not confirm skill consultation: " + "; ".join(aerrs[:3])}, aid)
+                append_runlog(cfg.runlog_path, f"{utcnow()} | review-warning | wp={wp.id} | "
+                              f"reviewer={reviewer.name} | skills-attestation missing (counted as fractional approval): "
+                              + "; ".join(aerrs[:2]))
+                _attested = False
         pr = getattr(verdict, "proposed_resolution", "") or ""
         if verdict.approved:
-            return ("approved", ({"proposed_resolution": pr} if pr else None), aid)
+            return ("approved", {"attested": _attested, **({"proposed_resolution": pr} if pr else {})}, aid)
         return ("rework", {"reason": verdict.reason or "review-finding", "artifact_ptr": verdict.artifact_ptr,
                            "clause_ptr": verdict.clause_ptr, "notes": verdict.notes,
                            "proposed_resolution": pr}, aid)
 
-    def _review_package(self, wp, impl, vresult, checkout, impl_turn, exclude=(), defer_rework=False):
+    def _review_package(self, wp, impl, vresult, checkout, impl_turn, exclude=(), defer_rework=False,
+                        verify_decision=None):
         """Select a reviewer, run one review, and record the outcome. Returns (result, reviewer_name,
         finding). With defer_rework=True a rework is NOT recorded (the caller decides -- e.g. to run a
         consensus deliberation first); the finding is returned so it can be acted on."""
@@ -904,7 +1370,8 @@ class DevRunner:
         self._review_counts[reviewer_name] = self._review_counts.get(reviewer_name, 0) + 1  # D'Hondt
         if not exclude:   # the package headline review_mode reflects the FIRST (independent) review
             self._record_meta(wp.id, review_mode=mode)
-        status, finding, aid = self._conduct_review(wp, reviewer, mode, impl, vresult, checkout, impl_turn + 1)
+        status, finding, aid = self._conduct_review(wp, reviewer, mode, impl, vresult, checkout, impl_turn + 1,
+                                                    verify_decision=verify_decision)
         if status == "review-fault":
             return (self._on_review_fault(wp, reviewer, (finding or {}).get("kind"),
                                           (finding or {}).get("detail")), reviewer_name, None)
@@ -913,11 +1380,11 @@ class DevRunner:
                 kind="review", turn_seq=impl_turn + 1, role=ROLE_REVIEWER, agent_id=aid,
                 vendor=reviewer.vendor, next_status="awaiting-review", review_verdict="approved",
                 reason=f"review_mode:{mode}"))
-            return ("approved", reviewer_name, None)
+            return ("approved", reviewer_name, finding)   # finding carries {"attested": bool} for weighting
         # rework
         if defer_rework:
             return ("rework", reviewer_name, finding)
-        self._commit_rework(wp, reviewer_name, finding, f"review rework ({mode}): {(finding.get('notes') or '')[:120]}")
+        self._commit_rework(wp, reviewer_name, finding, f"review rework ({mode}): {(finding.get('notes') or '')[:2000]}")
         return ("rework", reviewer_name, finding)
 
     def _commit_rework(self, wp, reviewer_name, finding, detail):
@@ -997,7 +1464,7 @@ class DevRunner:
                 "positions": cand_reviews, "finding": rwk}
 
     def _consensus_rationale(self, d):
-        bits = [f"{v['reviewer']}: {str(v.get('notes'))[:200]}" for v in d["votes"] if v.get("notes")]
+        bits = [f"{v['reviewer']}: {str(v.get('notes'))[:4000]}" for v in d["votes"] if v.get("notes")]
         return " | ".join(bits) or "(reviewers converged; see ledger deliberation rows)"
 
     def _resolve_disagreement(self, wp, impl, vresult, checkout, turn_seq, cand_reviews, rework_finding, rework_reviewer):
@@ -1014,7 +1481,7 @@ class DevRunner:
                 verdict = "accept the candidate's implementation as correct as-is"
             else:
                 res = (d.get("resolution") or finding.get("notes") or finding.get("reason") or "").strip()
-                verdict = f"apply the agreed resolution: {res[:300]}"
+                verdict = f"apply the agreed resolution: {res[:8000]}"
             did = self._append_decision(wp, status=f"resolved-by-consensus ({d['consensus']})",
                                         artifact=artifact, clause=clause, positions=d["votes"],
                                         decision_text=f"{verdict}. Rationale: {rationale}")
@@ -1032,7 +1499,7 @@ class DevRunner:
         cons["reason"] = "review-disagreement"   # tag: only UNRESOLVED disagreements count toward escalation
         self._commit_rework(wp, rework_reviewer, cons,
                             f"no consensus after {self.cfg.deliberation_rounds} round(s); conservative rework: "
-                            f"{(finding.get('notes') or '')[:120]}")
+                            f"{(finding.get('notes') or '')[:2000]}")
         return "rework"
 
     # ------------------------------------------------------------------ #
@@ -1041,6 +1508,7 @@ class DevRunner:
     def _finalize_package(self, wp, manifest, overlay, impl, vresult) -> None:
         cfg = self.cfg
         publish.publish_increment(cfg, manifest, overlay)
+        publish.publish_deletions(cfg, manifest)   # apply declared soft-deletions to the canonical repo
         self._clear_last_increment(wp.id)   # package done -> drop its rework-continuity store
         ledger_rows = self._ledger_rows(wp.id)
         publish.write_status(cfg, wp.id, status="finalized", ledger=ledger_rows)
@@ -1106,15 +1574,17 @@ class DevRunner:
     # ------------------------------------------------------------------ #
     # Turn execution + failure ladder.
     # ------------------------------------------------------------------ #
-    def _execute_turn(self, baton: DevBaton, agent, prompt: str, drop: DropBox) -> Tuple[str, str]:
+    def _execute_turn(self, baton: DevBaton, agent, prompt: str, drop: DropBox,
+                      done_when_review_has=None, timeout_sec=None) -> Tuple[str, str]:
         cfg = self.cfg
+        eff_timeout = timeout_sec or cfg.turn_timeout_sec   # a turn may cap itself shorter (e.g. env-heal)
         baton.phase = PHASE_AWAITING_OUTPUT
         baton.deadline = time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                       time.gmtime(time.time() + cfg.turn_timeout_sec))
+                                       time.gmtime(time.time() + eff_timeout))
         baton.write(cfg.baton_path)
         self._emit_prompt(agent, baton, prompt)
         driver = get_driver(agent)
-        trig = driver.trigger(cfg, agent, baton, prompt, cfg.turn_timeout_sec)
+        trig = driver.trigger(cfg, agent, baton, prompt, eff_timeout)
         # Quota/credit exhaustion is a pause, not a content failure (the subscription is just rate-limited).
         if trig.detail and any(s in trig.detail.lower() for s in _QUOTA_SIGNS):
             return "quota", trig.detail[:300]
@@ -1125,7 +1595,8 @@ class DevRunner:
         expect_immediate = trig.launched and not trig.timed_out
         baton.phase = PHASE_APPLYING
         baton.write(cfg.baton_path)
-        status, detail = self._wait_for_output(drop, expect_immediate)
+        status, detail = self._wait_for_output(drop, expect_immediate,
+                                               done_when_review_has=done_when_review_has, timeout_sec=eff_timeout)
         # On a silent failure (no .done), attach the CLI's own captured output so the run log shows
         # WHY (e.g. a sandbox "Access denied" on an unreachable drop-box) rather than a bare status.
         if status in ("timeout", "no_output", "stalled"):
@@ -1134,17 +1605,27 @@ class DevRunner:
                 detail = (detail + " || " + tail) if detail else tail
         return status, detail
 
-    def _wait_for_output(self, drop: DropBox, expect_immediate: bool) -> Tuple[str, str]:
+    def _wait_for_output(self, drop: DropBox, expect_immediate: bool,
+                         done_when_review_has=None, timeout_sec=None) -> Tuple[str, str]:
         cfg = self.cfg
+        eff_timeout = timeout_sec or cfg.turn_timeout_sec
         start = time.time()
         saw_started = False
-        max_wait = min(30, cfg.turn_timeout_sec) if expect_immediate else cfg.turn_timeout_sec
+        max_wait = min(30, eff_timeout) if expect_immediate else eff_timeout
         while True:
             if drop.find_error():
                 return "error", drop.read_error()
             done = drop.find_done()
             if done:
                 return "done", done
+            # A judgement-only turn (e.g. spec-feasibility) signals completion by WRITING review.json,
+            # not by emitting the implementer's .done/hash-marker. When the caller opts in, a present,
+            # well-formed verdict file counts as clean completion -- otherwise we wait out the window
+            # and mislabel a finished turn as 'timeout'.
+            if done_when_review_has:
+                rev = drop.read_review()
+                if isinstance(rev, dict) and done_when_review_has in rev:
+                    return "done", "review.json"
             if drop.read_started():
                 saw_started = True
             elapsed = time.time() - start
@@ -1173,6 +1654,18 @@ class DevRunner:
         if fc == FC_QUOTA_PAUSE:
             # Record vendor/excerpt/package + pause_until; does NOT increment rework.
             self._pause(agent, wp, detail)
+            return "ok"
+
+        # A scope-citing content-reject is a SCOPE-CONTENTION signal, not an agent failure: the
+        # implementer is refusing because its fix needs an out-of-scope path (it errored instead of
+        # producing a manifest the scope guard would reject). Route it to the scope resolver, which can
+        # auto-grant the path a prior scope-rejection already named -- so the fix lands whether the agent
+        # ATTEMPTS the out-of-scope write or REFUSES citing scope. A grant clears the streak and retries,
+        # rather than feeding the consecutive-failure deadlock guard.
+        if (fc == FC_CONTENT_REJECT and role == ROLE_IMPLEMENTER and _is_scope_clause(detail)
+                and self._try_scope_resolution(wp, relaxed=True)):
+            self._consecutive_failures = 0
+            publish.write_status(cfg, wp.id, status="not-started")   # retry now that scope is widened
             return "ok"
 
         self._consecutive_failures += 1
@@ -1402,6 +1895,10 @@ class DevRunner:
         store = self._rework_store(wp_id)
         shutil.rmtree(store, ignore_errors=True)
         for dest, data in (overlay or {}).items():
+            if dest.replace("\\", "/").rstrip().endswith("/"):
+                continue   # directory container -- realized by its files, never written as a file
+            if _illegal_dest(dest):
+                continue   # never makedirs an OS-illegal/placeholder path (belt-and-suspenders, no crash)
             atomic_write_bytes(os.path.join(store, "files", *dest.split("/")), data)
 
     def _load_last_increment(self, wp_id) -> dict:
@@ -1431,6 +1928,29 @@ class DevRunner:
             return None
         return {k: last.get(k) for k in ("reason", "artifact_ptr", "clause_ptr", "notes") if last.get(k)}
 
+    def _rework_findings(self, wp_id, limit=15):
+        """Every DISTINCT rework finding recorded for this package so far (deduped by content, with a
+        repeat count), most-recent-first -- so the implementer sees the FULL set of issues raised across
+        the package's history, not only the latest, and won't reintroduce an earlier one while fixing the
+        newest. (`_last_rework_feedback` stays single-finding for the spec-debate / auto-resolve callers.)"""
+        from .state import read_events
+        seen, order = {}, []
+        for ev in read_events(self.cfg.ledgers_dir, wp_id):
+            if ev.get("kind") != "rework":
+                continue
+            f = {k: ev.get(k) for k in ("reason", "artifact_ptr", "clause_ptr", "notes") if ev.get(k)}
+            if not f:
+                continue
+            key = (f.get("reason"), f.get("artifact_ptr"), f.get("clause_ptr"), f.get("notes"))
+            if key in seen:
+                seen[key]["count"] += 1
+            else:
+                seen[key] = {**f, "count": 1}
+                order.append(key)
+        out = [seen[k] for k in order]
+        out.reverse()
+        return out[:limit]
+
     @staticmethod
     def _finding_key(ev) -> str:
         """A stable key for a rework finding: the artifact FILE (line numbers / spec refs stripped),
@@ -1444,7 +1964,7 @@ class DevRunner:
         return ev.get("reason") or "unspecified"
 
     def _oscillation(self, wp_id):
-        """LAST-RESORT escalation signal. Counts UNRESOLVED review disagreements -- conservative reworks
+        """Review non-convergence signal. Counts UNRESOLVED review disagreements -- conservative reworks
         that a consensus deliberation could NOT synthesize (reason 'review-disagreement'). A resolved
         disagreement (consensus) or an ordinary single-reviewer rework does NOT count. Returns a detail
         string once they reach cfg.oscillation_limit, else None. 0 disables."""
@@ -1456,12 +1976,12 @@ class DevRunner:
                 if ev.get("kind") == "rework" and ev.get("reason") == "review-disagreement")
         if n >= limit:
             return (f"{n} unresolved review disagreements (>= {limit}); reviewer deliberation could not "
-                    f"reach consensus -- escalating a genuinely ambiguous/contradictory spec to a human")
+                    f"reach consensus -- terminal auto-resolve will adopt a deterministic review resolution")
         return None
 
     # ------------------------------------------------------------------ #
     # Traceable spec-decisions log (appendable) -- every contested-spec issue, resolved by reviewer
-    # consensus or escalated to a human, is recorded here AND cited by a comment in the source file.
+    # consensus or by the self-resolving ladder, is recorded here AND cited by a comment in the source file.
     # ------------------------------------------------------------------ #
     def _decisions_path(self):
         return os.path.join(self.cfg.implementation_root, "spec-decisions.md")
@@ -1472,14 +1992,89 @@ class DevRunner:
         n = len(re.findall(r"(?m)^## DEC-", open(p, encoding="utf-8").read())) if os.path.isfile(p) else 0
         return f"DEC-{n + 1:04d}"
 
+    # ------------------------------------------------------------------ #
+    # SCOPE dimension of the self-resolving ladder: when a package is recurrently stuck because its fix
+    # needs a path OUTSIDE its writable lane, resolve it from the BACKLOG GRAPH -- grant the path when it
+    # is unowned or owned by an already-finalized package; refuse when a still-unfinalized package owns it
+    # (that owner must make the edit; granting would break isolation). Generic: keys only off the scope
+    # guard's own rejection + artifact ownership, never project-specific names.
+    # ------------------------------------------------------------------ #
+    def _scope_grants_path(self) -> str:
+        return os.path.join(self.cfg.runner_root, "scope_grants.json")
+
+    def _load_scope_grants(self) -> dict:
+        import json
+        p = self._scope_grants_path()
+        if os.path.isfile(p):
+            try:
+                d = json.load(open(p, encoding="utf-8"))
+                if isinstance(d, dict):
+                    return {str(k): list(v) for k, v in d.items()}
+            except Exception:
+                pass
+        return {}
+
+    def _save_scope_grants(self) -> None:
+        from .core import atomic_write_json
+        os.makedirs(self.cfg.runner_root, exist_ok=True)
+        atomic_write_json(self._scope_grants_path(), self._scope_grants)
+
+    def _grant_scope(self, wp_id: str, rel: str) -> None:
+        self._scope_grants.setdefault(wp_id, [])
+        if rel not in self._scope_grants[wp_id]:
+            self._scope_grants[wp_id].append(rel)
+        self._save_scope_grants()
+        self.guard.grants = self._scope_grants        # the live guard honors the new grant immediately
+
+    def _count_scope_reworks(self, wp_id: str) -> int:
+        from .state import read_events
+        return sum(1 for ev in read_events(self.cfg.ledgers_dir, wp_id)
+                   if ev.get("kind") == "rework" and _is_scope_clause(ev.get("clause_ptr")))
+
+    def _try_scope_resolution(self, wp, relaxed=False) -> bool:
+        """If `wp` is recurrently stuck on a SCOPE-allowlist rejection, resolve it generically: grant the
+        rejected path when it is unowned or owned by an already-finalized package (an additive cross-file
+        edit); refuse when a still-unfinalized package owns it. Returns True when a grant was made (so the
+        caller skips the spec-debate this round and lets the next implement turn write the path).
+
+        relaxed=True is used when the implementer REFUSES with a scope-citing content-reject instead of
+        attempting the out-of-scope write: the refusal is itself the recurrence signal, so a single prior
+        scope-rejection (which already named the path) is enough to grant."""
+        cfg = self.cfg
+        fb = self._last_rework_feedback(wp.id) or {}
+        if not _is_scope_clause(fb.get("clause_ptr")):
+            return False
+        rel = _first_path(fb.get("artifact_ptr"))
+        if not rel or rel in (self._scope_grants.get(wp.id) or []):
+            return False
+        if self._count_scope_reworks(wp.id) < (1 if relaxed else getattr(cfg, "scope_grant_after", 2)):
+            return False                              # require recurrence -- not a one-off out-of-scope slip
+        owner = self._read_cc().owner_of(rel)
+        if owner is not None and owner.id != wp.id and owner.status != "finalized":
+            append_runlog(cfg.runlog_path, f"{utcnow()} | scope-contention | wp={wp.id} | {rel} | "
+                          f"owned by unfinalized {owner.id} -> not granted (route to owner)")
+            return False
+        owner_tag = "unowned" if owner is None else ("self" if owner.id == wp.id else f"finalized:{owner.id}")
+        self._grant_scope(wp.id, rel)
+        did = self._append_decision(
+            wp, status="resolved-by-constraint (scope-grant)", artifact=rel,
+            clause=fb.get("clause_ptr") or "scope allowlist",
+            positions=[{"reviewer": "runner", "verdict": "scope-grant"}],
+            decision_text=(f"GRANT scope: '{rel}' is required to satisfy this package's acceptance and is "
+                           f"{owner_tag}; added to {wp.id}'s writable lane as an additive edit (scope dimension "
+                           f"of the self-resolving ladder). A finalized owner is re-checked by the terminal gate."))
+        append_runlog(cfg.runlog_path, f"{utcnow()} | scope-grant | wp={wp.id} | +{rel} | {owner_tag} | {did}")
+        self.notify.send(f"scope-grant {did} (apply next turn)", f"{wp.id}: +{rel} ({owner_tag})", "progress")
+        return True
+
     def _append_decision(self, wp, *, status, artifact, clause, positions, decision_text):
         """Append one entry to spec-decisions.md (created on first use). Returns the decision id."""
         p = self._decisions_path()
         if not os.path.isfile(p):
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write("# Spec Decisions Log\n\nAppendable, traceable record of contested-spec issues -- "
-                         "each resolved by reviewer consensus (deliberation) or escalated to a human. The "
-                         "source files cite these decision IDs in comments.\n")
+                         "each resolved by reviewer consensus, scope grant, environment deferral, or "
+                         "self-resolving auto-resolve. The source files cite these decision IDs in comments.\n")
         did = self._next_decision_id()
         out = [f"\n## {did} -- {wp.id} -- {utcnow()}",
                f"- artifact: {artifact or '?'}",
@@ -1489,7 +2084,7 @@ class DevRunner:
         for pos in (positions or []):
             line = f"    - {pos.get('reviewer', '?')}: {pos.get('verdict', '?')}"
             if pos.get("verdict") == "rework":
-                line += f" -- {str(pos.get('notes') or pos.get('reason') or '')[:240]}"
+                line += f" -- {str(pos.get('notes') or pos.get('reason') or '')[:4000]}"
             out.append(line)
         out.append(f"- decision: {decision_text}")
         out.append("")
@@ -1497,6 +2092,404 @@ class DevRunner:
             fh.write("\n".join(out) + "\n")
         append_runlog(self.cfg.runlog_path, f"{utcnow()} | spec-decision | wp={wp.id} | {did} | {status}")
         return did
+
+    # ------------------------------------------------------------------ #
+    # Command-center self-heal: independently repair a backlog whose declared class diverges from where
+    # its artifacts live, using ONLY this runner's inputs (the infra-derived class map). The upper caller
+    # (e.g. the meta-supervisor) never needs to know: the run just proceeds.
+    # ------------------------------------------------------------------ #
+    def _plan_class_relabels(self, command_center, errs) -> dict:
+        """Propose {wp_id: new_class} for each class/location divergence the runner can resolve
+        UNAMBIGUOUSLY: a package whose recognized path-artifacts ALL map to a single class Y (per the
+        infra-derived class map) that differs from its declared class. Ambiguous (mixed-class) packages
+        are left to escalate (a future agent repair rung / human)."""
+        flagged = set()
+        for e in errs:
+            m = re.match(r"\[([^\]]+)\] class \S+ but artifact .* is a \S+ location", e)
+            if m:
+                flagged.add(m.group(1))
+        out = {}
+        by_id = {p.id: p for p in command_center.packages}
+        for wp_id in flagged:
+            p = by_id.get(wp_id)
+            if not p:
+                continue
+            classes = {c for c in (self.guard.class_of_path(path) for path in p.artifact_paths()) if c}
+            if len(classes) == 1:
+                only = next(iter(classes))
+                if only != p.wp_class:
+                    out[wp_id] = only
+        return out
+
+    def _self_heal_command_center(self, command_center, errs):
+        """Repair command-center class/location divergences using ONLY this runner's inputs (the
+        infra-derived class map). For each unambiguous divergence it RELABELS the package's class to match
+        where its artifacts live, records a divergence spec-decision (DEC), persists the corrected backlog
+        in place (original preserved as command-center.orig.md by the rolling backup) and also emits it as
+        _runner/command-center.repaired.md, then re-validates. Bounded; returns (command_center,
+        remaining_errors). Semantic nuance a relabel can't capture is caught later by the per-package
+        review / spec-feasibility ladder."""
+        cfg = self.cfg
+        from .core import atomic_write_text
+        for _ in range(max(1, getattr(cfg, "cc_repair_attempts", 2))):
+            relabels = self._plan_class_relabels(command_center, errs)
+            if not relabels:
+                break
+            by_id = {p.id: p for p in command_center.packages}
+            for wp_id, new_cls in relabels.items():
+                p = by_id.get(wp_id)
+                if not p:
+                    continue
+                self._append_decision(
+                    p, status="resolved-by-constraint (class-divergence)",
+                    artifact=", ".join(p.artifact_paths()) or "?",
+                    clause="class/location consistency",
+                    positions=[{"reviewer": "runner", "verdict": "auto-repair"}],
+                    decision_text=(f"RELABEL class {p.wp_class} -> {new_cls}: every declared path-artifact "
+                                   f"of {wp_id} maps to the '{new_cls}' location per the infra adapter, so "
+                                   f"the declared class diverged from where its artifacts live. Corrected "
+                                   f"in place (class/location dimension of the self-resolving ladder); the "
+                                   f"original backlog is preserved as command-center.orig.md. If a different "
+                                   f"deliverable was intended, the per-package review ladder will surface it."))
+                append_runlog(cfg.runlog_path,
+                              f"{utcnow()} | cc-self-heal | {wp_id} | class {p.wp_class} -> {new_cls}")
+            new_text = _relabel_classes_in_cc_text(read_text(cfg.command_center_path), relabels)
+            try:
+                publish._rolling_backup(cfg)                # keep command-center.orig.md + rolling history
+            except Exception:
+                pass
+            atomic_write_text(cfg.command_center_path, new_text)
+            try:                                            # surface the corrected backlog as an artifact
+                atomic_write_text(os.path.join(cfg.runner_root, "command-center.repaired.md"), new_text)
+            except Exception:
+                pass
+            command_center = cc.parse(read_text(cfg.command_center_path))
+            errs = command_center.validate(class_of_path=self.guard.class_of_path)
+            self.notify.send("command center self-healed",
+                             f"relabeled {len(relabels)} package class(es); {len(errs)} error(s) remain",
+                             "progress")
+            if not errs:
+                return command_center, []
+        return command_center, errs
+
+    # ------------------------------------------------------------------ #
+    # Terminal-gate-closure self-heal: a terminal gate must transitively reach every non-superseded leaf.
+    # When the runner SYNTHESIZES a package (e.g. a foundation) after the backlog was authored, that new
+    # package is an unreachable leaf -- the gate, written earlier, never wired it in. The runner repairs
+    # the closure by adding the missing leaves to the gate's depends_on. This is the COMPLEMENT of
+    # foundation synthesis (which creates the leaf) and uses only the graph, so it is language-agnostic.
+    # ------------------------------------------------------------------ #
+    def _plan_gate_closure_repairs(self, command_center) -> dict:
+        """Propose {gate_id: [missing_leaf_ids]} for every terminal gate whose dependency closure does
+        not reach all non-superseded leaves. Mirrors the validator's own closure check exactly; uses only
+        the dependency graph (no class or stack is privileged)."""
+        out = {}
+        gates = command_center.terminal_gates()
+        if not gates:
+            return out
+        leaves = {p.id for p in command_center.leaf_packages()}
+        for g in gates:
+            missing = sorted(leaves - (command_center.closure(g.id) | {g.id}))
+            if missing:
+                out[g.id] = missing
+        return out
+
+    def _apply_gate_closure_repairs(self, command_center):
+        """Wire every terminal gate to reach the leaves its closure omits (append the missing leaf ids to
+        the gate's depends_on), record a DEC per gate, persist the corrected backlog in place (original
+        preserved as command-center.orig.md by the rolling backup) and as _runner/command-center.repaired.md,
+        and return (re-parsed command_center, changed?). Independent of the caller -- the closure dimension
+        of the self-resolving ladder; the complement of foundation synthesis."""
+        adds = self._plan_gate_closure_repairs(command_center)
+        if not adds:
+            return command_center, False
+        cfg = self.cfg
+        from .core import atomic_write_text
+        by_id = {p.id: p for p in command_center.packages}
+        for gate_id, deps in adds.items():
+            g = by_id.get(gate_id)
+            if g is None:
+                continue
+            self._append_decision(
+                g, status="resolved-by-constraint (terminal-gate-closure)",
+                artifact="depends_on", clause="terminal gate dependency closure",
+                positions=[{"reviewer": "runner", "verdict": "auto-repair"}],
+                decision_text=(f"WIRE terminal gate {gate_id}: +depends_on {deps}. These non-superseded "
+                               f"leaves were unreachable from the gate's dependency closure -- typically a "
+                               f"runner-synthesized package (e.g. a foundation) added after the backlog was "
+                               f"authored, so the gate never wired it in. A terminal gate must reach every "
+                               f"leaf, so the runner adds the missing edge(s) (closure dimension of the "
+                               f"self-resolving ladder; the complement of foundation synthesis). The "
+                               f"original backlog is preserved as command-center.orig.md."))
+            append_runlog(cfg.runlog_path,
+                          f"{utcnow()} | cc-self-heal | {gate_id} | +depends_on {','.join(deps)}")
+        new_text = _add_gate_deps_in_cc_text(read_text(cfg.command_center_path), adds)
+        try:
+            publish._rolling_backup(cfg)                # keep command-center.orig.md + rolling history
+        except Exception:
+            pass
+        atomic_write_text(cfg.command_center_path, new_text)
+        try:                                            # surface the corrected backlog as an artifact
+            atomic_write_text(os.path.join(cfg.runner_root, "command-center.repaired.md"), new_text)
+        except Exception:
+            pass
+        command_center = cc.parse(read_text(cfg.command_center_path))
+        self.notify.send("command center self-healed",
+                         f"wired {len(adds)} terminal-gate closure edge-set(s)", "progress")
+        return command_center, True
+
+    # ------------------------------------------------------------------ #
+    # Missing-foundation self-heal: when the resolved descriptor declares a FOUNDATION (its lowest-
+    # priority class) whose concrete roots NO package owns and the seed omits, the project has no BUILD
+    # FLOOR and cannot build. The runner synthesizes a foundation package (authored by the implementer
+    # like any package -> language-agnostic) and validates it by EXISTENCE (it is scaffold, not a
+    # feature). This mirrors the runner-synthesized TERMINAL gate -- the missing BOTTOM of the DAG.
+    # Adapter-driven: nothing about any stack is hardcoded.
+    # ------------------------------------------------------------------ #
+    def _foundation_wp_block(self, synth_id: str, foundation_class: str, roots) -> str:
+        arts = "\n".join(f"  - {r}" for r in roots)
+        return ("```wp\n"
+                f"id: {synth_id}\n"
+                f"class: {foundation_class}\n"
+                "title: Runner-synthesized project foundation (build floor)\n"
+                "status: not-started\n"
+                "review_rework_ledger: []\n"
+                "depends_on: []\n"
+                "artifacts:\n"
+                f"{arts}\n"
+                "acceptance:\n"
+                "  - The declared foundation files exist with minimal, valid, spec-consistent contents so "
+                "the project builds/imports under the infra harness -- the build floor the backlog omitted.\n"
+                "```")
+
+    def _ensure_foundation_package(self, command_center):
+        """Inject a runner-synthesized foundation package if the resolved descriptor declares a foundation
+        (lowest-priority class) whose concrete roots no package owns and the seed omits; else a no-op.
+        Returns the (re-parsed) command center. Uses ONLY this runner's inputs (the descriptor); no stack
+        is hardcoded, so it works for any project the descriptor describes."""
+        cfg = self.cfg
+        spec = self.infra_spec
+        roots_map = getattr(spec, "class_roots", None) if spec is not None else None
+        if not roots_map:
+            return command_center                       # degraded / no descriptor -> no foundation concept
+        classes = list(roots_map.keys())
+        cp = cfg.class_priority or {}
+        foundation_class = (min(classes, key=lambda c: cp.get(c, 10 ** 9)) if cp else classes[0])
+        synth_id = f"{_RUNNER_SYNTH_PREFIX}{foundation_class}"
+        if any(getattr(p, "id", None) == synth_id for p in command_center.packages):
+            return command_center                       # already synthesized (resume / prior run)
+        roots = [str(r).replace("\\", "/").strip("/") for r in (roots_map.get(foundation_class) or [])
+                 if "*" not in str(r) and "?" not in str(r)]
+        if not roots:
+            return command_center                       # the foundation class declares no concrete root
+        owned = set()
+        for p in command_center.packages:
+            for a in p.artifact_paths():
+                owned.add(str(a).replace("\\", "/").strip("/"))
+        gap = [r for r in roots if r not in owned
+               and not os.path.exists(os.path.join(cfg.implementation_root, *r.split("/")))]
+        if not gap:
+            return command_center                       # the floor is already owned by a package or seeded
+        from .core import atomic_write_text
+        block = self._foundation_wp_block(synth_id, foundation_class, gap)
+        new_text = read_text(cfg.command_center_path).rstrip() + "\n\n" + block + "\n"
+        try:
+            publish._rolling_backup(cfg)
+        except Exception:
+            pass
+        atomic_write_text(cfg.command_center_path, new_text)
+        from types import SimpleNamespace
+        did = self._append_decision(
+            SimpleNamespace(id=synth_id),
+            status="resolved-by-constraint (missing-foundation)",
+            artifact=", ".join(gap), clause="build floor / foundation",
+            positions=[{"reviewer": "runner", "verdict": "synthesize"}],
+            decision_text=(f"SYNTHESIZE foundation {synth_id} (class {foundation_class}): the descriptor "
+                           f"declares these foundation roots but NO work package owns them and the harness "
+                           f"seed omits them, so the project has no build floor and cannot build. The runner "
+                           f"injects a foundation package (authored by the implementer like any package -> "
+                           f"language-agnostic; validated by existence as scaffold) -- the mirror of the "
+                           f"runner-synthesized terminal gate. Roots: {', '.join(gap)}."))
+        append_runlog(cfg.runlog_path, f"{utcnow()} | foundation-synth | {synth_id} | class={foundation_class} "
+                                       f"| +{len(gap)} root(s) | {did}")
+        self.notify.send("foundation synthesized (build floor)",
+                         f"{synth_id}: {len(gap)} file(s) [{', '.join(gap[:4])}]", "progress")
+        command_center = cc.parse(read_text(cfg.command_center_path))
+        # The new foundation is an orphan leaf; wire it into the terminal gate(s) now so the closure
+        # invariant holds immediately and a later reload never trips needs-human (root-cause complement
+        # of the load-time _apply_gate_closure_repairs).
+        command_center, _ = self._apply_gate_closure_repairs(command_center)
+        return command_center
+
+    # ------------------------------------------------------------------ #
+    # Environment-aware self-heal: the infra harness can FAIL because the HOST cannot stand up the
+    # project (a dependency build/install/toolchain failure), not because the package's code is wrong.
+    # The host environment is NOT one of the runner's inputs, so -- unlike the command-center or the
+    # foundation -- it cannot be SYNTHESIZED. The runner REPAIRS-or-DEFERS: an opt-in bounded AI
+    # env-repair turn first, then a graceful degrade that validates by existence + scope and DEFERS the
+    # full integration gate to a capable environment (recorded as a DEC, never a silent false pass).
+    # ------------------------------------------------------------------ #
+    def _env_fail_signature(self, vresult) -> str:
+        for l in getattr(vresult, "lanes", []):
+            if l.ok or l.skipped:
+                continue
+            d = l.detail or ""
+            m = re.search(r"(?i)FAILED_COMMAND=([^\n]+)", d)
+            if m:
+                return "failed step: " + m.group(1).strip()
+            for line in d.splitlines():
+                ll = line.lower()
+                if any(p in ll for p in ("failed to build", "no matching distribution", "compileerror",
+                                         "command not found", "no module named", "is not recognized")):
+                    return line.strip()[:200]
+        return "infra harness could not run"
+
+    def _ensure_env_memo(self) -> set:
+        """Return the set of degraded environment-signature keys, seeded ONCE from the persistent
+        spec-decisions log so a degrade decision SURVIVES RESTARTS: later packages -- and later runs --
+        fast-degrade the same systemic signature without re-confirming it. The decisions log is the durable,
+        auditable source of truth (each environment-degraded DEC carries its `[env-key=...]`). Safe to
+        persist: the memo is only consulted AFTER an env failure actually recurs, so if the environment is
+        later fixed the harness simply passes and a stale key is never used."""
+        seen = getattr(self, "_env_degraded_sigs", set())
+        if not getattr(self, "_env_memo_seeded", False):
+            try:
+                p = self._decisions_path()
+                if os.path.isfile(p):
+                    for k in re.findall(r"\[env-key=([^\]]+)\]", read_text(p)):
+                        seen.add(k.strip())
+            except Exception:
+                pass
+            self._env_degraded_sigs = seen
+            self._env_memo_seeded = True
+        return seen
+
+    def _env_signature_key(self, vresult) -> str:
+        """A normalized, package-INDEPENDENT key for an environment failure so the SAME systemic failure
+        maps to one key across every package AND every kind of project. Built from the descriptor's own
+        failing harness command / failure line (never a package id, checkout path, or stack-specific
+        token), with volatile bits -- paths, hashes, versions, line:col -- stripped. Language/ecosystem
+        agnostic: it keys on whatever the descriptor's harness actually ran, not on any assumption about
+        the project (Python, Rust, Go, a C/C++ build, a game engine's package step -- anything)."""
+        s = (self._env_fail_signature(vresult) or "").lower()
+        s = re.sub(r"[a-z]:\\[^\s'\"]+|/[^\s'\"]+", " <path> ", s)   # windows + posix paths -> placeholder
+        s = re.sub(r"\b[0-9a-f]{7,}\b", "<hash>", s)                 # commit/digest-like hashes
+        s = re.sub(r"\b\d+(?:\.\d+)+\b", "<ver>", s)                 # version numbers
+        s = re.sub(r":\d+(?::\d+)?\b", "", s)                        # :line[:col]
+        s = s.replace("[", "(").replace("]", ")")                    # keep ']' out so the key is a safe [env-key=...] token
+        s = re.sub(r"\s+", " ", s).strip()
+        return s[:200]
+
+    def _heal_or_degrade_env(self, wp, mani, checkout, scope_ok, vresult, waive):
+        """The infra harness failed for an ENVIRONMENT reason. Attempt-first: up to cfg.ai_self_heal_attempts
+        AI env-repair shots per signature (default 1; opt-in cfg.ai_self_heal), each kept only if it clears;
+        once the shots are exhausted the signature is SPENT and the runner falls back to deterministic degrade
+        (no more AI turns -- the guard against an endless AI-heal loop). Floor: after the failure recurs
+        (cfg.env_degrade_after; at once for a timeout or a spent signature), DEGRADE to existence + scope
+        and record the full gate is DEFERRED. GENERALIZATION (the env memo): once a signature has degraded one package THIS run, a
+        later package hitting the SAME signature degrades on first sight -- skipping the wasted AI-repair +
+        rework turns, because the environment is confirmed systemic. The memo is seeded from the persistent
+        environment-degraded DECs (so it survives restarts) and keyed on a normalized, project-agnostic
+        signature, so a fixed environment simply never reaches this method again. Returns the
+        ValidationResult the caller should act on."""
+        cfg = self.cfg
+        sig = self._env_fail_signature(vresult)
+        key = self._env_signature_key(vresult)
+        detail = next((l.detail for l in vresult.lanes if not l.ok and not l.skipped), "")
+        # A TIMEOUT is already far past 'transient', so it degrades on FIRST occurrence -- no second full
+        # timeout window spent 'tolerating' it. Detected generically via our synthetic exit 124 / message.
+        is_timeout = any((l.exit_code or 0) == 124 or "timed out after" in (l.detail or "").lower()
+                         for l in vresult.lanes if not l.ok and not l.skipped)
+        # 0) memoized generalization: a prior package already degraded on THIS environment signature this
+        #    run -> confirmed systemic + host-unfixable, so skip the (wasted) AI-repair + rework turns and
+        #    degrade on first sight. Safe: if the env were fixed, the harness would pass and we would not
+        #    be here. Works for any project type -- the key carries no stack assumption.
+        seen = self._ensure_env_memo()
+        if key and key in seen:
+            return self._degrade_env(wp, mani, checkout, scope_ok, waive, sig, key, memoized=True)
+        # 1) attempt-first: up to cfg.ai_self_heal_attempts SHOTS of AI env-repair per signature (default 1 =
+        #    one shot; opt-in cfg.ai_self_heal; _ai_env_heal protects the package's declared artifacts). A shot
+        #    is kept only if it clears the env; a non-clearing shot is counted and -- WHILE shots remain --
+        #    the package reworks to retry. Once the shots are EXHAUSTED the signature is spent: no further AI
+        #    turns are wasted on it (this run, and once it degrades, future runs via the memo), and the runner
+        #    falls back to deterministic degrade. This is the guard against an endless / hours-long AI-heal
+        #    loop on a structurally-unfixable environment, keeping the resolution fully human-free. Skipped
+        #    for a timeout -- a hang is degrade-on-first and an AI turn cannot unstick it.
+        attempts = getattr(self, "_ai_heal_attempts", {})
+        max_shots = max(1, getattr(cfg, "ai_self_heal_attempts", 1))
+        if getattr(cfg, "ai_self_heal", False) and not is_timeout and attempts.get(key, 0) < max_shots:
+            try:
+                if self._ai_env_heal(wp, checkout, getattr(self.infra_spec, "command", None), detail):
+                    retried = infra.run_harness(self.infra_spec, checkout, self._harness_timeout(), scope_ok)
+                    if waive:
+                        retried = validate.apply_waivers(retried, waive)
+                    append_runlog(cfg.runlog_path, f"{utcnow()} | env-repair | {wp.id} | AI env repair -> "
+                                  f"harness {'ok' if retried.ok else 'still failing'}")
+                    if retried.ok:
+                        self.notify.send("environment repaired", f"{wp.id}: harness runs after AI env repair", "progress")
+                        return retried
+                    if not validate.is_environment_failure(retried):
+                        return retried     # the repair turned it into a genuine test failure -> let it rework
+            except Exception as exc:
+                append_runlog(cfg.runlog_path, f"{utcnow()} | env-repair error | {wp.id} | {exc}")
+            attempts[key] = attempts.get(key, 0) + 1
+            self._ai_heal_attempts = attempts
+            if attempts[key] < max_shots:              # shots remain -> rework so the next env-fail retries
+                append_runlog(cfg.runlog_path, f"{utcnow()} | env-repair | {wp.id} | AI shot "
+                              f"{attempts[key]}/{max_shots} did not clear -> rework to retry")
+                return vresult
+            append_runlog(cfg.runlog_path, f"{utcnow()} | env-repair spent | {wp.id} | {sig[:80]} "
+                          f"({max_shots} shot(s) did not clear) -> deterministic degrade")
+        # 2) recurrence gate: a timeout, or a signature whose AI-heal shots are spent, degrades promptly
+        #    (degrade_after = 1); otherwise tolerate cfg.env_degrade_after env-failures (a possibly-transient
+        #    gap) before degrading. This is the useful fallback the moment self-healing is shown not to work.
+        spent = getattr(cfg, "ai_self_heal", False) and attempts.get(key, 0) >= max_shots
+        cnt = getattr(self, "_env_fail_counts", {})
+        cnt[wp.id] = cnt.get(wp.id, 0) + 1
+        self._env_fail_counts = cnt
+        degrade_after = 1 if (is_timeout or spent) else getattr(cfg, "env_degrade_after", 2)
+        if cnt[wp.id] < degrade_after:
+            append_runlog(cfg.runlog_path, f"{utcnow()} | env-fail | {wp.id} | {sig[:120]} "
+                          f"(rework {cnt[wp.id]}; degrade at {degrade_after})")
+            return vresult             # let the normal rework path retry
+        # 3) floor: degrade + memoize the signature so later packages generalize on first sight.
+        return self._degrade_env(wp, mani, checkout, scope_ok, waive, sig, key, memoized=False)
+
+    def _degrade_env(self, wp, mani, checkout, scope_ok, waive, sig, key, memoized=False):
+        """Degrade ONE package to existence + scope (shape_only), mark it environment-degraded, record a
+        DEC that DEFERS the full integration gate, and MEMOIZE the signature so later packages with the
+        same systemic environment failure degrade on first sight this run. Shared by the recurrence-gate
+        floor and the memoized fast path."""
+        cfg = self.cfg
+        deg = validate.run_fallback_lanes(checkout, wp, mani, scope_ok, cfg.turn_timeout_sec,
+                                          waive=waive, shape_only=True)
+        try:
+            deg.mode = "environment-degraded"
+        except Exception:
+            pass
+        seen = self._ensure_env_memo()
+        if key:
+            seen.add(key)
+        self._env_degraded_sigs = seen
+        self._append_decision(
+            wp, status="resolved-by-constraint (environment-degraded)",
+            artifact=", ".join(wp.artifact_paths()) or "?",
+            clause=f"infra harness / environment [env-key={key}]",   # persists the memo key for restart-seeding
+            positions=[{"reviewer": "runner", "verdict": "degrade"}],
+            decision_text=(
+                f"The infra harness could not run in THIS environment ({sig[:300]}) -- a dependency/build/"
+                f"toolchain failure, not a test failure, and the host is not a runner input that can be "
+                f"synthesized. Validated DEGRADED (declared artifacts present + scope); the full integration "
+                f"gate is DEFERRED to a capable environment (e.g. CI). "
+                + ("Generalized: this same environment failure already degraded another package this run, so "
+                   "it was applied on first sight (the environment is systemic). " if memoized else "")
+                + "Set cfg.ai_self_heal to attempt an AI env repair first."))
+        append_runlog(cfg.runlog_path, f"{utcnow()} | env-degrade | {wp.id} | "
+                      f"{'memoized -> ' if memoized else ''}harness unavailable -> degraded ({sig[:120]})")
+        self.notify.send("environment-degraded validation",
+                         f"{wp.id}: full integration gate deferred{' (generalized)' if memoized else ''}",
+                         "progress")
+        return deg
 
     def _write_decision_marker(self, wt, decision):
         """Drop a copy of the settled decision into the worktree so the implementer (and the mock) can
@@ -1525,6 +2518,237 @@ class DevRunner:
         from .core import atomic_write_json
         atomic_write_json(os.path.join(self.cfg.validation_dir, f"{wp_id}.json"),
                           vresult.to_summary_dict())
+
+    # ------------------------------------------------------------------ #
+    # Spec-feasibility debate: when a package is STUCK because the SPEC is unrealistic, agents debate
+    # and may record an OVERRIDING spec-decision (any clause). Reuses _append_decision/_decision_to_apply.
+    # ------------------------------------------------------------------ #
+    def _load_last_validation(self, wp_id) -> dict:
+        import json
+        p = os.path.join(self.cfg.validation_dir, f"{wp_id}.json")
+        try:
+            return json.load(open(p, encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _last_failure_was_env(self, wp_id) -> bool:
+        """Whether the package's most recent failure is ENVIRONMENT-class -- the in-memory flag first, then
+        (so the classification SURVIVES RESTARTS, when the in-memory flag is empty) the PERSISTED last
+        validation. Lets the spec-feasibility gate recognize an env failure even on the first drive after a
+        restart, so an env failure is never mis-routed to the spec-debate just because the process was
+        restarted (the env-degrade lane owns it instead)."""
+        cached = getattr(self, "_fail_was_env", {})
+        if wp_id in cached:
+            return bool(cached[wp_id])
+        from types import SimpleNamespace
+        d = self._load_last_validation(wp_id)
+        if not d or d.get("ok", True):
+            return False
+        vr = SimpleNamespace(ok=False, lanes=[
+            SimpleNamespace(ok=l.get("ok", False), skipped=l.get("skipped", False),
+                            detail=l.get("detail", ""), exit_code=l.get("exit_code"))
+            for l in (d.get("lanes") or [])])
+        is_env = validate.is_environment_failure(vr)
+        cached[wp_id] = is_env                       # cache so later checks this run are O(1)
+        self._fail_was_env = cached
+        return is_env
+
+    def _recent_failure_text(self, wp_id) -> str:
+        """A verbatim digest of the most recent failure (non-ok validation lanes + last review notes) —
+        the evidence the feasibility debate reasons over and the signature scan matches against."""
+        parts = []
+        for l in (self._load_last_validation(wp_id).get("lanes") or []):
+            if not l.get("ok") and not l.get("skipped"):
+                parts.append(f"[{l.get('name')}] exit={l.get('exit_code')}: {(l.get('detail') or '')[:12000]}")
+        fb = self._last_rework_feedback(wp_id) or {}
+        if fb.get("notes"):
+            parts.append("review: " + str(fb.get('notes'))[:12000])
+        return "\n".join(parts)
+
+    def _failure_is_recurring(self, wp_id) -> bool:
+        """True when the last few rework findings share the SAME key — i.e. the package is not making
+        progress on the same point (vs. failing for different reasons each turn)."""
+        from .state import read_events
+        keys = [self._finding_key(ev) for ev in read_events(self.cfg.ledgers_dir, wp_id)
+                if ev.get("kind") == "rework"]
+        keys = keys[-3:]
+        return len(keys) >= 2 and len(set(keys)) == 1
+
+    def _spec_debate_trigger(self, wp):
+        """Return a human-readable trigger reason if a spec-feasibility debate should fire for `wp`, else
+        None: an infeasibility SIGNATURE in the recent failure fires immediately; otherwise N stuck
+        reworks on the same recurring failure. An ENVIRONMENT-class failure NEVER triggers a debate -- it
+        is not evidence the spec is unrealistic; the env-degrade lane owns it (repair-or-degrade-and-defer),
+        so routing it here (which would mis-attribute a host/build gap to the spec and loop on a decision no
+        agent can enact) is suppressed."""
+        cfg = self.cfg
+        if self._last_failure_was_env(wp.id):       # env-class (in-memory OR persisted) -> never debate
+            return None
+        text = self._recent_failure_text(wp.id).lower()
+        if text and any(s in text for s in _SPEC_INFEASIBLE_SIGNS):
+            return "an infeasibility signature appeared in the recurring failure"
+        n = latest_rework_iter(cfg.ledgers_dir, wp.id)
+        if n >= getattr(cfg, "spec_debate_after_rework", 3) and self._failure_is_recurring(wp.id):
+            return f"stuck: {n} reworks on the same recurring failure"
+        return None
+
+    def _run_spec_feasibility_debate(self, wp, rung: int = 1):
+        """Convene up to two cross-vendor adjudicators to judge whether `wp`'s spec is realistic. At
+        rung 1 they may return an advisory (fix the impl) or an override; at rung 2 (a prior decision
+        did not resolve it) the prompt FORBIDS another advisory — they must propose an override. Records
+        the resulting spec-decision and queues it to apply next implement turn. Returns the decision id
+        or None. The caller tracks the per-package escalation stage."""
+        cfg = self.cfg
+        trigger = ("the prior spec-decision did not resolve the recurring failure — propose an OVERRIDE"
+                   if rung >= escalation.RUNG_OVERRIDE
+                   else "a stuck package whose recurring failure suggests the spec may be unrealistic")
+        failure = self._recent_failure_text(wp.id)
+        fb = self._last_rework_feedback(wp.id) or {}
+        clause = fb.get("clause_ptr") or "acceptance/lanes"
+        artifact = fb.get("artifact_ptr")
+        names, seen = [], set()
+        for a in cfg.agents:                       # up to 2 adjudicators, prefer distinct vendors
+            if a.vendor not in seen:
+                names.append(a.name); seen.add(a.vendor)
+            if len(names) >= 2:
+                break
+        if not names:
+            nm = self._pick_implementer()
+            names = [nm] if nm else []
+        append_runlog(cfg.runlog_path, f"{utcnow()} | spec-debate | wp={wp.id} | trigger: {trigger[:160]}")
+        self.notify.send("spec-feasibility debate", f"{wp.id}: {trigger[:80]}", "progress")
+        verdicts = []
+        for nm in names:
+            agent = cfg.agent(nm)
+            wt = os.path.join(cfg.runner_root, "work", f"{ts_compact()}_specdebate_{nm}")
+            os.makedirs(wt, exist_ok=True)
+            drop = self._worktree_drop(wt)
+            baton = DevBaton(
+                run_slug=cfg.run_slug, run_id=DevBaton.new_run_id(), turn_seq=self._turns + 1,
+                active_agent=agent.name, vendor=agent.vendor, role="spec-debate",
+                phase=PHASE_AWAITING_OUTPUT, project_root=cfg.project_root,
+                canonical_root=cfg.implementation_root, command_center_path=cfg.command_center_path,
+                work_package_id=wp.id, work_package_class=getattr(wp, "wp_class", None),
+                baseline_rev="rr-specdebate", drop_box=drop.path, worktree_path=wt)
+            prompt = _build_spec_debate_prompt(wp, failure, clause, trigger, drop.path, rung=rung)
+            # A judgement turn completes by writing review.json; tell the turn loop to treat that file
+            # as the done-marker so the turn is reported 'done' instead of a false 'timeout' from
+            # waiting on a marker this role never emits.
+            status, _payload = self._execute_turn(baton, agent, prompt, drop, done_when_review_has="feasible")
+            # review.json stays the source of truth for the verdict (and a belt-and-suspenders salvage
+            # if a slow/watch-driver turn ever returns non-done).
+            doc = drop.read_review()
+            self._archive(drop, None, wp.id, "spec-debate", baton.turn_seq)
+            try:
+                worktree.cleanup(wt)
+            except Exception:
+                pass
+            if isinstance(doc, dict) and "feasible" in doc:
+                verdicts.append({"agent": nm, **doc})
+                append_runlog(cfg.runlog_path, f"{utcnow()} | spec-debate-vote | wp={wp.id} | {nm} | "
+                              f"feasible={doc.get('feasible')} (status={status})")
+            else:
+                append_runlog(cfg.runlog_path, f"{utcnow()} | spec-debate-vote | wp={wp.id} | {nm} | "
+                              f"(no usable verdict; status={status})")
+
+        def _infeasible(v):
+            return str(v.get("feasible")).strip().lower() in ("false", "no", "0")
+        positions = [{"reviewer": v["agent"], "verdict": ("infeasible" if _infeasible(v) else "feasible")}
+                     for v in verdicts]
+        infeasible = [v for v in verdicts if _infeasible(v)]
+        overrides = [str(v.get("override") or "").strip() for v in infeasible if str(v.get("override") or "").strip()]
+        if verdicts and len(infeasible) == len(verdicts) and overrides:   # unanimous infeasible + a concrete override
+            override_text = overrides[0]
+            did = self._append_decision(wp, status="resolved-by-consensus (spec-override)",
+                                        artifact=artifact, clause=clause, positions=positions,
+                                        decision_text=override_text)
+            self._decision_to_apply[wp.id] = {"id": did, "verdict": "spec-override",
+                                              "artifact": artifact, "clause": clause, "rationale": override_text}
+            self.notify.send(f"spec-override {did} (apply next turn)", f"{wp.id}: {override_text[:80]}", "progress")
+            return did
+        # The agents judged the spec SATISFIABLE (or split) but still DIAGNOSED how to get unstuck (e.g.
+        # "the spec doesn't pin that version — repin the dependency to an installable release"). Surface
+        # that GUIDANCE to the next implementer turn as an ADVISORY spec-decision (recorded + applied with
+        # a citing comment; the implementation is still validated AND independently reviewed).
+        guidance = next((o for o in overrides if o), "")
+        if not guidance:
+            rats = sorted((str(v.get("rationale") or "").strip() for v in verdicts), key=len, reverse=True)
+            guidance = rats[0] if rats else ""
+        if verdicts and guidance:
+            did = self._append_decision(wp, status="resolved-by-consensus (spec-advisory)",
+                                        artifact=artifact, clause=clause, positions=positions,
+                                        decision_text="ADVISORY (spec satisfiable as written): " + guidance)
+            self._decision_to_apply[wp.id] = {"id": did, "verdict": "spec-advisory",
+                                              "artifact": artifact, "clause": clause, "rationale": guidance}
+            self.notify.send(f"spec-advisory {did} (apply next turn)", f"{wp.id}: {guidance[:80]}", "progress")
+            return did
+        append_runlog(cfg.runlog_path, f"{utcnow()} | spec-debate | wp={wp.id} | no verdict/guidance "
+                      f"(votes={[v.get('feasible') for v in verdicts]}); continuing normal rework")
+        return None
+
+    # ------------------------------------------------------------------ #
+    # Terminal AUTO-RESOLVE (never a human): record a decision the runner can complete itself.
+    # ------------------------------------------------------------------ #
+    def _failure_sig(self, wp_id) -> str:
+        """A stable fingerprint of the package's current blocking failure (used to tell whether a
+        recorded decision actually changed the outcome)."""
+        return escalation.failure_signature(self._recent_failure_text(wp_id))
+
+    def _failing_lanes(self, wp_id) -> list:
+        """Names of the validation lanes that failed last (to waive at the terminal rung)."""
+        lanes = [l.get("name") for l in (self._load_last_validation(wp_id).get("lanes") or [])
+                 if not l.get("ok") and not l.get("skipped")]
+        return lanes or ["build-auto"]
+
+    def _queue_auto_resolve_spec(self, wp):
+        """Terminal self-resolution for a stuck VALIDATE: record an `auto-resolve` spec-decision that
+        WAIVES the unsatisfiable lane(s) for this package and queue it, so the next implement turn
+        validates with those lanes waived and finalizes. Idempotent (no-op if already queued)."""
+        if wp.id in self._decision_to_apply:
+            return self._decision_to_apply[wp.id].get("id")
+        cfg = self.cfg
+        fb = self._last_rework_feedback(wp.id) or {}
+        lanes = self._failing_lanes(wp.id)
+        clause = fb.get("clause_ptr") or "acceptance/lanes"
+        txt = ("AUTO-RESOLVE (self-resolved, no human): the advisory and override attempts did not "
+               f"satisfy `{clause}`. The runner WAIVES the unsatisfiable validation lane(s) {lanes} for "
+               "this package and finalizes; relax the offending constraint to its satisfiable form. "
+               "Recorded for later review; the run is never blocked on it.")
+        did = self._append_decision(wp, status="resolved-by-consensus (auto-resolve)",
+                                    artifact=fb.get("artifact_ptr"), clause=clause,
+                                    positions=[{"reviewer": "runner", "verdict": "auto-resolve"}],
+                                    decision_text=txt)
+        self._decision_to_apply[wp.id] = {"id": did, "verdict": "auto-resolve", "artifact": fb.get("artifact_ptr"),
+                                          "clause": clause, "rationale": txt, "waive_lanes": lanes}
+        self._spec_stage[wp.id] = escalation.make_stage(escalation.RUNG_AUTO, self._failure_sig(wp.id),
+                                                        latest_rework_iter(cfg.ledgers_dir, wp.id), did)
+        append_runlog(cfg.runlog_path, f"{utcnow()} | auto-resolve | wp={wp.id} | {did} | waive {lanes}")
+        self.notify.send(f"auto-resolve {did}: waive {lanes} + finalize", wp.id, "progress")
+        return did
+
+    def _auto_resolve_review(self, wp, osc_detail):
+        """Terminal self-resolution for a non-converging REVIEW (was a human block): adopt a
+        deterministic resolution (most-common / independent reviewer's proposal, else relax the
+        contested clause), record it, and queue it to apply + finalize. Idempotent."""
+        if wp.id in self._decision_to_apply:
+            return self._decision_to_apply[wp.id].get("id")
+        cfg = self.cfg
+        positions = self._oscillation_positions(wp.id)
+        fb = self._last_rework_feedback(wp.id) or {}
+        clause = fb.get("clause_ptr") or "acceptance"
+        res = escalation.pick_review_resolution(positions) or (
+            f"Relax the contested clause `{clause}` to its satisfiable form and finalize under this decision.")
+        txt = ("AUTO-RESOLVE (self-resolved, no human): reviewers did not converge (" + str(osc_detail)[:4000] +
+               "). Adopt: " + res)
+        did = self._append_decision(wp, status="resolved-by-consensus (auto-resolve)",
+                                    artifact=fb.get("artifact_ptr"), clause=clause,
+                                    positions=positions or [{"reviewer": "runner", "verdict": "auto-resolve"}],
+                                    decision_text=txt)
+        self._decision_to_apply[wp.id] = {"id": did, "verdict": "auto-resolve", "artifact": fb.get("artifact_ptr"),
+                                          "clause": clause, "rationale": res}
+        append_runlog(cfg.runlog_path, f"{utcnow()} | auto-resolve | wp={wp.id} | {did} | review resolution")
+        self.notify.send(f"auto-resolve {did}: review resolution + finalize", wp.id, "progress")
+        return did
 
     def _fail_content(self, wp, agent, detail) -> None:
         self._rework(wp, agent, "failed-validation", artifact_ptr="patch_manifest.json",

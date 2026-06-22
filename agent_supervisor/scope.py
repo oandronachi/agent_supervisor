@@ -3,7 +3,8 @@
 Before publishing, the runner validates every manifest `dest` against a per-package scope allowlist.
 A destination is allowed only if it is:
 
-  1. a DECLARED package artifact — a literal path or glob in the package's `artifacts` field; or
+  1. a DECLARED package artifact — a literal path, a directory (trailing slash → its whole subtree),
+     or a glob in the package's `artifacts` field; or
   2. inside an ADAPTER-declared class root for the package's class — the writable globs the project's
      infra descriptor maps to that class (e.g. an "API" class confined to `include/**`, a "TESTS" class
      to `tests/**`). The class names and their roots are whatever the descriptor declares; no taxonomy
@@ -105,8 +106,9 @@ class ScopeGuard:
     """Validates manifest destinations for a single work package against the scope allowlist
     (rule 1: a declared artifact; rule 2: a class root the infra descriptor maps to the package's class)."""
 
-    def __init__(self, adapter: Adapter):
+    def __init__(self, adapter: Adapter, grants: Optional[dict] = None):
         self.adapter = adapter
+        self.grants = grants if grants is not None else {}   # wp_id -> [granted path/glob] from scope-decisions
 
     def check(self, dest: str, wp) -> ScopeResult:
         rel = safe_relpath(dest)
@@ -116,15 +118,33 @@ class ScopeGuard:
         first = rel.split("/", 1)[0]
         if first == RUNNER_NAMESPACE:
             return ScopeResult(False, "runner-owned-namespace", rel)
-        # 1. Declared package artifact (literal or glob).
+        # 1. Declared package artifact (literal, directory subtree, or glob). A '<placeholder>' segment in
+        #    a declared path (e.g. 'reports/runs/<run_id>/metrics.json') is a SPEC token, not a literal
+        #    folder name: treat it as a single-segment wildcard so a CONCRETE run dir is in scope.
         for pat in wp.artifact_paths():
-            sp = safe_relpath(pat) or pat.replace("\\", "/").strip("/")
-            if glob_match(rel, sp):
+            patn = pat.replace("\\", "/")
+            sp = safe_relpath(pat) or patn.strip("/")
+            spw = re.sub(r"<[^<>/]+>", "*", sp)     # '<run_id>' -> '*'
+            # A declared DIRECTORY artifact (trailing slash, e.g. 'src/pkg/schemas/') authorizes the
+            # whole subtree beneath it. Without this a package can declare the dir (and repo-shape can
+            # require it) yet be unable to write ANY file into it -- scope forbids 'src/pkg/schemas/x.py'
+            # while repo-shape reports the dir 'missing': an unsatisfiable package.
+            if patn.rstrip().endswith("/") and (rel == sp or rel.startswith(sp + "/")
+                                                or rel.startswith(re.sub(r"<[^<>/]+>", "*", sp).rstrip("/") + "/")):
+                return ScopeResult(True, "declared-artifact-dir", rel)
+            if glob_match(rel, spw):
                 return ScopeResult(True, "declared-artifact", rel)
         # 2. Adapter-declared class root for this package's class.
         for root in self.adapter.class_roots(wp.wp_class):
             if glob_match(rel, root):
                 return ScopeResult(True, f"adapter-class-root:{wp.wp_class}", rel)
+        # 3. Runtime scope GRANT — a recorded scope-decision widened this package's lane (its fix needs a
+        #    path that is unowned or owned by an already-finalized package). Generic: path-based, never the
+        #    _runner namespace (rejected above), no project specifics.
+        for pat in (self.grants.get(getattr(wp, "id", ""), ()) if self.grants else ()):
+            sp = safe_relpath(pat) or pat.replace("\\", "/").strip("/")
+            if rel == sp or (pat.rstrip().endswith("/") and rel.startswith(sp + "/")) or glob_match(rel, sp):
+                return ScopeResult(True, "granted-scope", rel)
         return ScopeResult(False, "out-of-scope", rel)
 
     def check_all(self, dests: List[str], wp) -> Tuple[bool, List[ScopeResult]]:

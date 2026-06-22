@@ -178,18 +178,54 @@ def build_config(minimal: bool = False) -> "OrderedDict":
                                        "reviewer runs, durably stamped review_mode: degraded-same-vendor. When "
                                        "false, such a package is blocked: independent-review-unavailable.")
 
-        c["required_approvals"] = 1
-        c["_required_approvals"] = ("Consecutive approving reviews of the SAME validated candidate before a "
-                                    "package is finalized. ADJUST to 2 for stricter double-review (a second "
-                                    "independent reviewer runs after the first approves; finalize needs BOTH; "
-                                    "any rework/block breaks the streak).")
+        c["ai_self_heal"] = True
+        c["_ai_self_heal"] = ("Opt-in environment repair (degraded AND full validation). The lanes already "
+                              "self-heal deterministically: on a missing/unbuildable-environment error "
+                              "(tool/runtime/deps absent, or a dependency that won't build) they provision the "
+                              "project's declared deps and retry, and if still unrunnable they DEGRADE/skip "
+                              "(never fail on the runner's own env gap). When this is true, a further rung runs "
+                              "AI env-repair turn(s) first -- ENVIRONMENT-ONLY (if a turn edits the package's "
+                              "declared source the heal is rejected), then retry. Set false to keep validation "
+                              "fully deterministic. Genuine test failures still fail either way.")
 
-        c["ratio_scope"] = "implement"
-        c["_ratio_scope"] = ("'implement' (default) = the ratio governs ONLY implementer turns; reviews stay "
-                             "cross-vendor independent. 'all' = one shared counter spans EVERY turn "
-                             "(implement+review), trading review independence for a global call ratio (a "
-                             "skewed ratio then self-reviews, tagged rotation-self-review). Weights: "
-                             "--ratio <name>=<weight> or agent_ratio.")
+        c["ai_self_heal_attempts"] = 1
+        c["_ai_self_heal_attempts"] = ("AI env-repair SHOTS per failure signature before giving up and falling "
+                                       "back to deterministic degrade-and-defer. 1 = one shot (default); set >1 "
+                                       "to retry. The guard against an endless / hours-long AI-heal loop on a "
+                                       "structurally-unfixable environment — the resolution stays human-free.")
+
+        c["env_degrade_after"] = 2
+        c["_env_degrade_after"] = ("Environment-class failures tolerated (reworked) before the runner DEGRADES "
+                                   "validation to existence+scope and DEFERS the full integration gate to a "
+                                   "capable environment (recorded as a spec-decision). A timeout, or a signature "
+                                   "whose AI-heal shots are spent, degrades at once.")
+
+        c["env_reprobe_every"] = 10
+        c["_env_reprobe_every"] = ("Speed knob for a systemically broken environment. Once a failure has degraded "
+                                   "THIS run, skip the (doomed) harness for later packages and degrade them "
+                                   "directly, re-probing with the real harness every Nth package to detect a "
+                                   "recovered environment. Safe: a provisioning failure means the package's tests "
+                                   "never ran anyway, so only the futile build is skipped. 10 trades at most 9 "
+                                   "packages of recovery-detection lag for a large speedup; set 0 to always run "
+                                   "the harness.")
+
+        c["harness_timeout_sec"] = 900
+        c["_harness_timeout_sec"] = ("Timeout (seconds) for build/test VALIDATION — the infra harness and the "
+                                     "degraded fallback lanes. 900 = 15 minutes; set 0 to inherit turn_timeout_sec. "
+                                     "Set lower so a doomed build or a hang gives up sooner WITHOUT shortening "
+                                     "agent turns.")
+
+        c["required_approvals"] = 2
+        c["_required_approvals"] = ("Consecutive approving reviews of the SAME validated candidate before a "
+                                    "package is finalized. With 2, a second independent reviewer runs after the "
+                                    "first approves; finalize needs BOTH; any rework/block breaks the streak.")
+
+        c["ratio_scope"] = "all"
+        c["_ratio_scope"] = ("'implement' = the ratio governs ONLY implementer turns; reviews stay cross-vendor "
+                             "independent. 'all' = one shared counter spans EVERY turn (implement+review), "
+                             "trading review independence for a global call ratio (a skewed ratio then "
+                             "self-reviews, tagged rotation-self-review). Weights: --ratio <name>=<weight> "
+                             "or agent_ratio.")
 
         c["auto_upstream"] = False
         c["upstream_runner_path"] = None
@@ -198,14 +234,18 @@ def build_config(minimal: bool = False) -> "OrderedDict":
                                "NEVER infers a backlog from docs. Without upstream_runner_path this is a "
                                "bounded needs-human escalation. Leave both as-is unless you have one.")
 
-        c["max_rework_iters"] = 4
-        c["_max_rework_iters"] = ("K: rework attempts for ONE package before it is blocked and escalated. "
-                                  "ADJUST higher (e.g. 20) for stubborn work, lower to fail fast.")
+        c["max_rework_iters"] = 100
+        c["_max_rework_iters"] = ("K: rework attempts for ONE package. With spec_feasibility_debate=true, "
+                                  "reaching K queues terminal auto-resolve instead of halting; keep this high "
+                                  "enough for advisory/override verification "
+                                  "(spec_debate_after_rework + 2*spec_decision_verify_after is the minimum). "
+                                  "With spec_feasibility_debate=false, on_rework_exhausted applies.")
 
         c["on_rework_exhausted"] = "halt"
-        c["_on_rework_exhausted"] = ("At max_rework_iters: 'halt' (default) = block the package AND stop the "
-                                     "run as needs-human; 'block' = block it but keep other ready packages "
-                                     "moving; 'retry' = never block (risks an unbounded loop).")
+        c["_on_rework_exhausted"] = ("Legacy behavior when spec_feasibility_debate=false. At max_rework_iters: "
+                                     "'halt' (default) = block the package AND stop the run as needs-human; "
+                                     "'block' = block it but keep other ready packages moving; 'retry' = never "
+                                     "block (risks an unbounded loop).")
 
         c["consecutive_failure_factor"] = 2
         c["_consecutive_failure_factor"] = ("Deadlock guard: escalate to needs-human after "
@@ -215,10 +255,10 @@ def build_config(minimal: bool = False) -> "OrderedDict":
                                             "(factor x reviewer-count). Distinct from max_rework_iters.")
 
         c["oscillation_limit"] = 5
-        c["_oscillation_limit"] = ("LAST-RESORT escalation: after this many UNRESOLVED review disagreements "
-                                   "(a split the deliberation could NOT synthesize, falling back to a "
-                                   "conservative rework) the package is blocked as 'review-disagreement' and "
-                                   "escalated (both positions logged in spec-decisions.md). Resolved "
+        c["_oscillation_limit"] = ("Review non-convergence threshold: after this many UNRESOLVED review "
+                                   "disagreements (a split the deliberation could NOT synthesize, falling back "
+                                   "to a conservative rework), spec_feasibility_debate=true records a terminal "
+                                   "auto-resolve decision and adopts a deterministic resolution. Resolved "
                                    "consensuses and ordinary reworks do NOT count. 0 disables.")
 
         c["reviewer_consensus"] = True
@@ -227,12 +267,37 @@ def build_config(minimal: bool = False) -> "OrderedDict":
                                     "synthesis honoring both requirements is usually possible. Consensus = a "
                                     "unanimous verdict OR a shared proposed_resolution; the agreed fix is "
                                     "recorded verbatim in spec-decisions.md and applied with a citing "
-                                    "'SPEC-DECISION <id>' source comment, then finalized. Needs >=2 reviewer "
+                                    "'SPEC-DECISION <id>' source comment, then RE-REVIEWED (the applied diff goes "
+                                    "through a fresh independent review) before finalizing. Needs >=2 reviewer "
                                     "agents. Set false to disable.")
 
         c["deliberation_rounds"] = 2
         c["_deliberation_rounds"] = ("Max deliberation rounds for reviewers to converge before a split falls "
                                      "back to a conservative rework. More rounds = more chances to synthesize.")
+
+        c["spec_feasibility_debate"] = True
+        c["_spec_feasibility_debate"] = ("When a package is STUCK because its SPEC is unrealistic (an "
+                                         "infeasibility signature, OR spec_debate_after_rework stuck reworks "
+                                         "on the same failure), agents debate and record a spec-decision in "
+                                         "spec-decisions.md. Decisions ESCALATE automatically: advisory (fix "
+                                         "the impl) -> override (relax/repin the constraint) -> auto-resolve "
+                                         "(the runner waives the unsatisfiable lane / adopts a resolution and "
+                                         "finalizes). The same ladder also catches non-converging REVIEWS. "
+                                         "The terminal rung SELF-RESOLVES, so a package NEVER escalates to a "
+                                         "human and never livelocks to the rework cap. On by default; set "
+                                         "false to fall back to the legacy rework-cap halt.")
+        c["spec_debate_after_rework"] = 3
+        c["_spec_debate_after_rework"] = ("N stuck reworks on the SAME recurring failure that trigger the "
+                                          "feasibility debate (infeasibility signatures trigger it "
+                                          "immediately). Keep below max_rework_iters so the debate runs "
+                                          "before the package exhausts its rework budget.")
+        c["spec_decision_verify_after"] = 2
+        c["_spec_decision_verify_after"] = ("K: after a spec-decision is recorded, if the SAME failure "
+                                            "recurs for this many more reworks the decision is deemed "
+                                            "ineffective and the package escalates a rung (advisory -> "
+                                            "override -> auto-resolve). The failure is matched by a "
+                                            "normalized signature, so 'same failure' ignores version/path "
+                                            "noise.")
 
         c["turn_timeout_sec"] = 3600
         c["started_grace_sec"] = 300

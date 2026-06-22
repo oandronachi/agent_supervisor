@@ -25,7 +25,7 @@ bounded work in scoped worktrees and hand complete artifacts back to the runner.
 | **Agent boundary** | Agents write only to scoped drop-boxes; the runner is the sole writer of canonical state |
 | **Review model** | Cross-vendor review by default, stamped degraded same-vendor review only when explicitly allowed |
 | **Validation model** | Descriptor-driven harness in a clean checkout; infra-degraded fallback lanes when no descriptor exists |
-| **Resilience model** | Atomic writes, crash recovery, command-center self-heal, retry/handoff/quarantine/needs-human ladder |
+| **Resilience model** | Atomic writes, crash recovery, command-center self-heal, environment-aware validation, and bounded self-resolution |
 | **Verification** | Hermetic `selftest.py` with mock agents plus a focused infra-adapter test |
 
 ---
@@ -78,13 +78,15 @@ ready package
   -> verify hashes and destination scope
   -> validate in a clean checkout
   -> route to independent reviewer
-  -> finalize atomically, or rework/block/quarantine
+  -> finalize atomically, rework, quarantine, degrade, or record a decision
 ```
 
 Agents never edit the canonical output directly. An implementer writes complete
-files under `<drop-box>/files/<dest>` and a `patch_manifest.json`. A reviewer
-writes a `review.json`. The runner reads those artifacts, verifies them, and is
-the only process that updates the command center or publishes source files.
+files under `<drop-box>/files/<dest>` and a `patch_manifest.json`; intentional
+removals go in `deletions[]` and are soft-deleted by the runner into
+`_historical_files/`. A reviewer writes a `review.json`. The runner reads those
+artifacts, verifies them, and is the only process that updates the command
+center or publishes source files.
 
 ---
 
@@ -104,9 +106,10 @@ the only process that updates the command center or publishes source files.
 | `agent_supervisor/worktree.py` | Ephemeral worktrees and clean validation checkouts |
 | `agent_supervisor/validate.py` | Harness invocation and infra-degraded fallback lanes |
 | `agent_supervisor/review.py` | Reviewer selection, review modes, verdict parsing |
-| `agent_supervisor/publish.py` | Atomic publish and completion artifacts |
+| `agent_supervisor/publish.py` | Harvest, atomic publish, soft deletions, quarantine, and completion artifacts |
 | `agent_supervisor/core.py` | Atomic writes, hashes, timestamps, backups, run log helpers |
 | `agent_supervisor/skills.py` | Per-agent skill discovery and attestation support |
+| `agent_supervisor/escalation.py` | Pure helpers for the advisory -> override -> auto-resolve decision ladder |
 
 The module split is intentionally boring: project-specific behavior is data,
 not code. Backlog structure comes from the command center. Build and path rules
@@ -156,13 +159,19 @@ runner to validate deterministically.
 
 ### 5. Scope is enforced before validation and review
 
-The destination scope guard checks every manifest destination against either a
-declared package artifact or a class root from the infra descriptor. The
-`_runner/**` namespace is never writable by agents. Shared files are not magic
-exceptions; they must be explicitly owned by a package.
+The destination scope guard checks every manifest destination and deletion
+against a declared package artifact, a class root from the infra descriptor, or
+a durable runner-recorded scope grant. Declared artifacts include literal paths,
+dotfiles, common extensionless repo files such as `LICENSE`, directory
+subtrees, globs, and `<placeholder>` path segments. The `_runner/**` namespace
+is never writable by agents. Shared files are not magic exceptions; they must be
+explicitly owned by a package.
 
 A clean validation result cannot override a scope violation. Out-of-scope output
-is quarantined and routed as a spec gap.
+is quarantined and routed as a spec gap. If a recurring fix needs a path that is
+unowned or owned by an already-finalized package, the runner can record a
+`scope-grant` decision and retry; paths owned by unfinalized packages remain
+isolated.
 
 ### 6. Validation runs in a clean checkout
 
@@ -175,6 +184,16 @@ When an `infra-adapter.json` exists, validation is full and descriptor-driven.
 When no descriptor exists, validation is visibly `infra-degraded` and uses
 conservative fallback lanes such as repo shape, manifest scope, detected
 build/test command, and any declared command.
+
+Validation is environment-aware. If a detected command or descriptor harness
+cannot run because the host lacks a runtime, toolchain, dependency, cache path,
+or enough time, the runner classifies that separately from a real code/test
+failure. Degraded lanes can provision declared dependencies and retry. Full
+harness runs can optionally use bounded AI environment repair; otherwise the
+runner records an `environment-degraded` decision, validates by existence and
+scope, and defers the full gate to a capable environment. Repeated systemic
+environment failures can be memoized and periodically re-probed rather than
+wasting every package on the same doomed setup.
 
 ### 7. Infra is AI-generated once, then deterministic
 
@@ -227,14 +246,32 @@ finding, not regenerate the package from a blank slate.
 
 When reviewers split, the runner can run a consensus deliberation. Reviewers
 see each other's positions and are pushed toward a concrete resolution. If they
-converge, the resolution is recorded in `spec-decisions.md` and the implementer
-applies it with a citing `SPEC-DECISION <id>` source comment.
+converge, the resolution is recorded in `spec-decisions.md`, the implementer
+applies it with a citing `SPEC-DECISION <id>` source comment, and the applied
+diff is reviewed again before normal finalization.
 
-Only unresolved disagreement counts toward the oscillation guard. This prevents
-the build from thrashing while still preserving a traceable record of ambiguous
-or contested requirements.
+Only unresolved disagreement counts toward the oscillation guard. With the
+self-resolving ladder enabled, repeated non-convergence records an
+`auto-resolve` decision and adopts a deterministic resolution instead of
+thrashing or paging a human by default.
 
-### 11. Crash safety is a first-class concern
+### 11. Stuck specs self-resolve through a bounded ladder
+
+Some failures are not ordinary implementation bugs: an impossible dependency
+pin, no installable artifact for the requested platform, contradictory
+requirements, or a review dispute that will not converge. The runner treats each
+spec decision as a hypothesis and verifies whether the same normalized failure
+recurs. If it does, the package climbs a bounded ladder:
+
+```text
+advisory -> override -> auto-resolve
+```
+
+The terminal rung waives only the unsatisfiable lane or adopts a deterministic
+review resolution, records the decision, and finalizes. Scope violations and
+other unrelated failing lanes remain enforced.
+
+### 12. Crash safety is a first-class concern
 
 Persistence uses temp-file + fsync + `os.replace` writes in the same directory.
 The design assumes a local fixed NTFS volume because atomic replace is only
@@ -243,24 +280,30 @@ center rewrites, JSON summaries, and published files.
 
 On resume, the runner reloads `dev_baton.json`. If an implementer turn was in
 flight and a completed increment is already waiting in the drop-box, the runner
-reuses that increment instead of relaunching the agent.
+reuses that increment instead of relaunching the agent. Transient mid-turn
+states (`in-progress`, `awaiting-review`) return to ready states, and transient
+blocks such as quota or reviewer unavailability are requeued on resume.
 
-### 12. Failure is bounded and classified
+The CLI driver captures stdout/stderr to files and kills the entire child
+process tree on timeout, so a wedged grandchild process cannot keep the runner
+stuck past the configured deadline.
+
+### 13. Failure is bounded and classified
 
 Failures are not all the same. The runner records classes such as
 `content-reject`, `validation-fail`, `missing-tool`, `agent-stall`,
 `agent-timeout`, `quota-pause`, `review-unavailable`, and
-`review-disagreement`.
+`environment-degraded`.
 
-The ladder is:
+Turn-level failures still follow a bounded retry/handoff path:
 
 ```text
-retry -> vendor handoff -> quarantine -> needs-human
+retry -> vendor handoff -> quarantine / block with evidence
 ```
 
-Quota pauses are recorded and do not count as rework. Repeated failures and
-review oscillation are bounded so the run stops with evidence instead of
-looping indefinitely.
+Quota pauses are recorded and do not count as rework. Repeated validation,
+review, spec, and environment failures are bounded by recorded decisions so the
+run does not loop indefinitely.
 
 ---
 
@@ -291,7 +334,15 @@ The self-test then deliberately injects failure modes:
 | `skills_attestation` | Required skill usage is detected and enforced |
 | `review_fault_recovers` | Malformed review output triggers re-review, not rework |
 | `reviewer_consensus` | Reviewer disagreement can produce a recorded spec decision |
-| `review_oscillation` | Repeated unresolved disagreement escalates to a human |
+| `review_oscillation` | Repeated unresolved disagreement auto-resolves before the rework cap |
+| `manifest_soft_delete` | Accepted deletions move files to `_historical_files/` instead of destroying them |
+| `scope_grant` | Recurring out-of-scope fixes can be granted only when ownership allows it |
+| `degraded_self_heal` | Degraded validation provisions/retries and skips unrunnable host gaps |
+| `environment_aware_self_heal` | Harness environment failures degrade and defer instead of masquerading as code failures |
+| `ai_heal_one_shot` | AI environment repair is bounded per failure signature |
+| `kill_process_tree` | Timed-out agent turns terminate child process trees cleanly |
+| `foundation_synthesis` | Missing descriptor-implied build floor is added as a runner-synthesized package |
+| `terminal_gate_closure_self_heal` | Terminal gates are wired to omitted leaves when the graph makes the repair obvious |
 
 The focused `tools/infra_test.py` covers the AI-infra-adapter path: the mock
 analyst reads the infra material, emits `infra-adapter.json`, the runner
@@ -312,16 +363,18 @@ A completed run leaves both machine-readable and human-readable evidence.
 | `_runner/_history/` | Archived turn artifacts |
 | `_runner/quarantine/` | Rejected or malformed agent outputs |
 | `_runner/infra-adapter.json` | Persisted descriptor used for validation and scope |
+| `_runner/scope_grants.json` | Durable scope grants recorded by the runner |
 | `_runner/cc_history/` | Rolling command-center backups for self-heal |
 | `implementation-manifest.json` | Final package/artifact/review/validation summary |
 | `final-status-summary.md` | Human-readable completion report |
-| `spec-decisions.md` | Append-only contested-spec decisions |
+| `spec-decisions.md` | Append-only decisions: reviewer consensus, spec advisory/override/auto-resolve, scope grants, environment deferrals, and runner repairs |
 | `run.log` | Canonical progress and event log |
 
 Superseded published files are moved out of the artifact tree into
 `_historical_files/`, with relative paths preserved and each move recorded in
 `_historical_files/_moved.log`. This keeps the accepted output tree clean while
-retaining traceability.
+retaining traceability. Accepted deletions use the same archive with a
+`_deleted_` tag.
 
 ---
 
@@ -330,10 +383,11 @@ retaining traceability.
 `agent_supervisor` demonstrates a practical architecture for agentic delivery:
 use AI where it is strong, but surround it with deterministic control.
 
-It shifts the human role from turn-by-turn supervision to upfront planning and
-bounded intervention. The human provides the backlog, docs, infra, and policy
-configuration. The runner then enforces the workflow and asks for help only
-when the evidence says automation should stop.
+It shifts the human role from turn-by-turn supervision to upfront planning,
+policy, and post-run audit. The human provides the backlog, docs, infra, and
+configuration. The runner enforces the workflow, records its own repairs and
+degradations, and asks for help only when an external input is genuinely
+missing or a configured hard stop is reached.
 
 The design is especially relevant for larger AI-native builds because it makes
 the agent contract explicit:
@@ -343,7 +397,8 @@ the agent contract explicit:
 - Validation is independent of the agent's own workspace.
 - Review is independent of implementation.
 - State is durable and inspectable.
-- Failures are classified and bounded.
+- Failures are classified, bounded, and recorded as decisions when the runner
+  self-resolves them.
 
 That is the difference between "an assistant edited some files" and "a managed
 software delivery run produced accepted artifacts."
@@ -362,8 +417,9 @@ The project deliberately does not try to solve every part of software delivery.
 - Cross-vendor review depends on having at least two configured reviewer-capable
   agents. Same-vendor review is possible only as an explicit degraded mode.
 - Full validation depends on a usable infra descriptor and harness. Without
-  that, the runner reports `infra-degraded` instead of pretending to have full
-  assurance.
+  that, the runner reports `infra-degraded`; when the harness exists but the
+  local host cannot stand the environment up, package validation can be marked
+  `environment-degraded` with the full gate deferred.
 - It is a local orchestrator, not a hosted service. Windows/local NTFS behavior
   is part of the crash-safety contract.
 
@@ -383,7 +439,7 @@ behavior in explicit inputs.
 - **Descriptor-driven validation** that avoids stack-specific runner code.
 - **Independent review** as a hard gate before publish.
 - **Crash recovery and self-healing** for long-running agent builds.
-- **Human escalation** that is bounded, classified, and evidence-backed.
+- **Self-resolving escalation** that is bounded, classified, and evidence-backed.
 - **Mock-agent testing** that verifies the orchestration layer without spending
   real agent subscription turns.
 

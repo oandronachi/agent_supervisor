@@ -10,13 +10,13 @@
 
 - **What it is:** a deterministic, hands-off orchestrator that builds a prepared backlog into finished code. For each work package it has the configured **implementer** agent write it and a **different-vendor reviewer** check it, validates against the project's own infra, and loops work → validate → review → rework → finalize until the whole backlog is `finalized` and a terminal integration gate is green.
 - **Run it (one trigger):** `python run.py <output-folder> --command-center <work-packages-file> --docs "<file-or-folder>|<file-or-folder>"` — then you only get progress reports and a completion notice.
-- **You provide (explicit inputs, no assumed layout):** the positional path is the output folder, used exactly as given (the runner appends nothing and assumes no surrounding project tree). `--command-center` (a file of ` ```wp  `blocks) is REQUIRED;` --docs `(files and/or folders,` |`-separated) and` --infra `are optional (a file or folder; absent →` infra-degraded` fallback lanes).
+- **You provide (explicit inputs, no assumed layout):** the positional path is the output folder, used exactly as given (the runner appends nothing and assumes no surrounding project tree). `--command-center` (a file of ` ```wp ` blocks) is required; `--docs` (files and/or folders, `|`-separated) and `--infra` are optional (a file or folder; absent -> `infra-degraded` fallback lanes).
 - **Weighted turns:** `--ratio <agent>=<weight>` (e.g. `--ratio codex=6 --ratio claude=3`) distributes implementer turns by D'Hondt, interleaved as evenly as possible, keyed by your configured agent names (`0` excludes an agent).
 - **Generic infra:** the build/validate rules aren't hardcoded — an AI reads whatever `--infra` points at and generates an `infra-adapter.json` (harness location, per-class roots, validate command + result parsing) that the runner then uses deterministically, so any stack works without code changes. No class names or build commands are baked into the Python.
 - **You get:** published source inside your output folder, the command center updated to `finalized`, per-package ledgers, and `implementation-manifest.json` + `final-status-summary.md`.
 - **Agents:** the vendor CLIs you configure in `runner.config.json` (defaults: `codex` and `claude`), on personal subscriptions — no API keys (the runner scrubs them). Agents only write to a scoped drop-box; the runner is the sole writer of canonical state.
-- **Guardrails:** a destination scope guard (no out-of-scope or shared-file writes), clean-checkout validation, mandatory independent review, and a retry → handoff → quarantine → needs-human failure ladder.
-- **Resilient:** on resume it reuses an in-flight implementer increment instead of re-launching the agent (crash recovery), and the command center self-heals from rolling backups if a write is ever corrupted.
+- **Guardrails:** a destination scope guard (no out-of-scope or shared-file writes), clean-checkout validation, mandatory independent review, and recorded self-resolution for recurring spec/environment failures.
+- **Resilient:** on resume it reuses an in-flight implementer increment instead of re-launching the agent, requeues transient blocks, force-kills timed-out CLI process trees, and self-heals command-center issues from backups or deterministic repairs where possible.
 - **Verify:** `python selftest.py` — drives a hermetic example project end-to-end with mock agents (no real CLIs, no network).
 - **Requirements:** Python 3.9+ and the agent CLIs you run; the tool itself needs **no third-party packages** (standard library only). The only optional dependency is `pytest`, used by the bundled `+infra` example — install it however you like, e.g. in a virtual environment: `python -m venv .venv`, activate it, then `pip install pytest`. (A project the runner validates can bring its own environment too — its `validate.command` may invoke a venv, Docker, or WSL.)
 
@@ -28,9 +28,9 @@ is green. The human issues **one** trigger and thereafter only receives progress
 completion notice.
 
 The design is crash-safe and auditable: accepted increments are published **atomically**, agents write
-only into scoped **drop-boxes**, every turn is archived under `_runner/_history/`, and failures walk a
-bounded **retry → vendor-handoff → quarantine → needs-human** ladder, with progress and completion
-notifications throughout.
+only into scoped **drop-boxes**, every turn is archived under `_runner/_history/`, and recurring
+spec/environment failures are resolved by a bounded decision ladder recorded in `spec-decisions.md`.
+Progress, blocked states, degraded validation, and completion are all surfaced explicitly.
 
 ## What it does, in one trigger
 
@@ -45,7 +45,7 @@ Inputs are EXPLICIT — the runner assumes **no** folder structure. The position
 folder, used exactly as given (nothing is appended; all control state and the infra descriptor are
 written inside it). It then drives the work loop to completion as the sole writer of canonical state:
 agents only ever write into a write-scoped drop-box; the runner validates, scope-guards, reviews,
-publishes, records status, and escalates.
+publishes, records status, and either reworks, finalizes, degrades, or records a bounded decision.
 
 | input | flag | required | meaning |
 | --- | --- | --- | --- |
@@ -88,7 +88,8 @@ project tree, and the runner assumes none:
 Everything the runner produces and tracks goes **inside the output folder you name**: published
 artifacts at its root, all control state under `<output>/_runner/` (`dev_baton.json`, `ledgers/`,
 `_history/`, and the persisted `infra-adapter.json`), plus `implementation-manifest.json`,
-`final-status-summary.md`, and `spec-decisions.md` when contested specs arise. On a **fresh** run any
+`final-status-summary.md`, and `spec-decisions.md` when contested specs, environment deferrals, or
+runner repairs arise. On a **fresh** run any
 pre-existing content in a non-empty output folder is moved aside into a `<ts>_existing/` subfolder
 (never deleted); a run that finds prior control state (`_runner/dev_baton.json`) **resumes in place**.
 
@@ -169,8 +170,11 @@ flowchart TD
   VAL -- pass --> REV["cross-vendor review vs acceptance"]
   REV -- approved --> FIN["finalize: atomic publish to the output folder"]
   REV -- "rework (finding)" --> RW
-  REV -- "split (disagree)" --> CONS["deliberation -> consensus -> spec-decisions.md"]
-  CONS --> FIN
+  REV -- "split (disagree)" --> CONS["deliberation -> spec-decisions.md"]
+  CONS --> RW
+  VAL -- "recurring env/spec failure" --> DEC["decision ladder:<br/>advisory -> override -> auto-resolve"]
+  DEC --> RW
+  DEC -- "terminal auto-resolve" --> FIN
   RW --> IMPL
   FIN --> READY
   READY -- "all finalized + terminal gate green" --> DONE["run complete:<br/>implementation-manifest.json + final-status-summary.md"]
@@ -231,7 +235,12 @@ For each ready package:
 1. mark it `in-progress`; arm a `DevBaton` for an implementer;
 2. create an ephemeral scoped worktree from the latest canonical state;
 3. the implementer writes complete changed files + `patch_manifest.json` into its drop-box (advisory
-   smoke checks allowed, but they do not finalize);
+   smoke checks allowed, but they do not finalize). To **remove** an existing in-scope file the
+   implementer lists its path in the manifest's `deletions[]`: the runner **moves** it into
+   `_historical_files/<ts>_deleted_<name>_` — the exact mechanism that archives a file superseded on
+   replace, so nothing is destroyed (the bytes are preserved in the archive) but consumers and the
+   repo-shape existence check no longer see the original. Applied to both the validation checkout and the
+   canonical repo and scope-guarded like any write; a file is never removed by merely omitting it;
 4. the runner harvests the manifest, verifies hashes, runs the **destination scope guard**, and runs
    **authoritative validation in a clean checkout** (the infra harness, or fallback lanes when
    degraded);
@@ -241,16 +250,26 @@ For each ready package:
    `artifact_ptr`, and a `clause_ptr`;
 7. finalize only when validation passed **and** review approved; else `in-rework` or `blocked`.
 
-A reviewer that returns a real finding triggers a genuine **rework**: the implementer is handed the recorded finding and **resumes from its last drop** — its previous files are re-seeded into the worktree so it *edits* them rather than restarting from a clean baseline (it still resubmits the complete manifest), and it's counted against `max_rework_iters`. Every reviewer, by contrast, reviews the candidate **fresh** — a stateless, first-time review with no prior versions, earlier reviews, or rework history. But a reviewer that *can't produce a trusted verdict* — a turn crash/timeout, a missing or garbled `review.json`, or a skills-attestation miss — is a **review fault**, not a rework: the validated candidate is **re-reviewed** (handing off to another reviewer when available), never re-implemented. Re-reviews are bounded by `consecutive_failure_factor × reviewer-count`; if no reviewer can produce a trusted verdict the package is **blocked for a human** (never silently accepted, never charged to the implementer). When two reviewers *split* on a candidate (one approves, one reworks), a **consensus deliberation** runs first (up to `deliberation_rounds` rounds): each reviewer sees the other's position and is urged to *propose a concrete resolution* — a synthesis that honors both requirements is usually possible (for example, when two reviewers each insist on a different but individually-valid criterion, the resolution composes both rather than picking one). Reviewers converge by a unanimous verdict **or** by stating the same proposed resolution; the agreed fix is recorded **verbatim** as a numbered entry in **`spec-decisions.md`** (an append-only, traceable log) and applied by the implementer with a citing `SPEC-DECISION <id>` source comment, then finalized without re-litigation. Only a genuinely irreconcilable split falls back to a conservative rework. As a **last resort** — after `oscillation_limit` *unresolved* disagreements (deliberation couldn't synthesize) — the runner escalates the package to a human as **`review-disagreement`**, appending both positions to `spec-decisions.md`.
+A reviewer that returns a real finding triggers a genuine **rework**: the implementer is handed the recorded finding and **resumes from its last drop** — its previous files are re-seeded into the worktree so it *edits* them rather than restarting from a clean baseline (it still resubmits the complete manifest), and it's counted against `max_rework_iters`. Every reviewer, by contrast, reviews the candidate **fresh** — a stateless, first-time review with no prior versions, earlier reviews, or rework history. But a reviewer that *can't produce a trusted verdict* — a turn crash/timeout, a missing or garbled `review.json`, or a hard skills-attestation miss — is a **review fault**, not a rework: the validated candidate is **re-reviewed** (handing off to another reviewer when available), never re-implemented. Re-reviews are bounded by `consecutive_failure_factor × reviewer-count`; if no reviewer can produce a trusted verdict the package is **blocked as transient reviewer-unavailable** (never silently accepted, never charged to the implementer) and can be requeued on resume. When two reviewers *split* on a candidate (one approves, one reworks), a **consensus deliberation** runs first (up to `deliberation_rounds` rounds): each reviewer sees the other's position and is urged to *propose a concrete resolution* — a synthesis that honors both requirements is usually possible. Reviewers converge by a unanimous verdict **or** by stating the same proposed resolution; the agreed fix is recorded **verbatim** as a numbered entry in **`spec-decisions.md`** and applied by the implementer with a citing `SPEC-DECISION <id>` source comment; the **applied diff then goes through a fresh independent review** before finalizing. If reviewers repeatedly cannot converge, the same self-resolving ladder records an `auto-resolve` decision and adopts a deterministic resolution instead of livelocking.
+
+**Spec-feasibility debate + self-resolving escalation (unrealistic specs, never a human).** The deliberation above resolves *reviewer* disagreement; a unified, self-resolving ladder handles a package that is **stuck because the spec itself can't be satisfied** — whether it shows up at **validate** (an infeasibility signature: a pinned dependency/version with no installable artifact, an absent toolchain, contradictory pins) or at **review** (reviewers can't converge). Every spec-decision is treated as a **hypothesis** and verified against the next outcome (a normalized *failure signature*, so "same failure" ignores version/path noise); if the same failure persists the package climbs one rung, and the **terminal rung self-resolves** so a package **never escalates to a human and never livelocks to the rework cap**:
+
+1. **advisory** — up to two cross-vendor agents judge the spec realistic and say "fix the implementation/lock."
+2. **override** — if the *same* failure recurs `spec_decision_verify_after` reworks later, a re-debate (escalated frame that *forbids* another advisory) records a `spec-override` that relaxes/repins the offending constraint.
+3. **auto-resolve (terminal)** — if it *still* recurs (or the rework cap is hit, or a review can't converge), the runner records an `auto-resolve` decision and **waives the unsatisfiable lane** (only that lane; scope and the others stay enforced) — or, for a review, adopts a deterministic resolution — and **finalizes**.
+
+Every rung is appended to **`spec-decisions.md`** (`resolved-by-consensus (spec-advisory | spec-override | auto-resolve)`) and applied via `SPEC-DECISION.txt` with a citing source comment, forming an auditable `DEC-0001 → DEC-0002 → DEC-0003` chain for later review — off the critical path, since the run is never blocked. On by default (`spec_feasibility_debate`); the trade-off of "never human" is that, as a last resort, the runner autonomously relaxes a constraint it couldn't satisfy and proceeds, recorded rather than blocked. Set `spec_feasibility_debate: false` to fall back to the legacy rework-cap halt.
 
 ### Destination scope guard
 
-Every manifest `dest` is checked against a per-package allowlist: a **declared artifact** (literal or
-glob in `artifacts`), or an **adapter class root** for the package's class (the writable globs the
-descriptor's `class_roots` maps to that class). Shared files (lockfiles, generated indexes, shared
-configs, …) and the `_runner/**` namespace are never implicit exceptions — they are allowed only when a
-package explicitly declares them. A violation is quarantined and routed as a `spec-gap`; clean
-validation and reviewer approval cannot override it.
+Every manifest `dest` and `deletions[]` entry is checked against a per-package allowlist: a **declared
+artifact** (literal path, dotfile, common extensionless repo file such as `LICENSE`, directory subtree,
+glob, or path with a `<placeholder>` segment), an **adapter class root** for the package's class, or a
+durable runner-recorded **scope grant**. Shared files (lockfiles, generated indexes, shared configs, …)
+and the `_runner/**` namespace are never implicit exceptions. A violation is quarantined and routed as a
+`spec-gap`; clean validation and reviewer approval cannot override it. If a recurring fix needs an
+out-of-scope path that is unowned or owned by an already-finalized package, the runner can record a
+`scope-grant` decision and retry; paths owned by unfinalized packages stay isolated.
 
 ### Infra adapter — descriptor-driven, AI-generated
 
@@ -266,7 +285,26 @@ Resolution order: an explicit `--infra-descriptor`; a persisted descriptor in th
 at (a folder *or* a single file, in any layout) and generates one (`infra.py`), which the runner
 schema-validates and persists. With no resolvable descriptor the run is **infra-degraded** and uses
 generic multi-stack fallback lanes (detected build file → conventional command, plus any
-package-declared command) — it never falls back to a privileged stack. A different stack (Rust, C#,
+package-declared command) — it never falls back to a privileged stack. These lanes are
+**self-healing**: if a detected command can't run because the project's environment isn't provisioned
+(missing runtime, tool, or dependencies), the runner installs the project's declared dependencies and
+retries once; if it still can't run, that lane is **skipped with a warning** rather than failing the
+package — degraded mode never blocks on the runner's own inability to stand up an environment (the
+authoritative gate remains a real `--infra` descriptor plus the mandatory independent review). A
+command that genuinely runs and fails is still a real failure. Optionally (config `ai_self_heal: true`,
+default off) a further rung runs **AI env-repair turn(s)** before degrading: up to `ai_self_heal_attempts`
+shots per failure signature (default **1**), each **environment-only** — if a turn edits the package's
+declared source the heal is rejected — then the command is retried. Once the shots are exhausted the
+signature is *spent* and the runner falls back to **deterministic degrade-and-defer** (no more AI turns,
+no human in the loop) — the guard against an endless AI-heal loop. (`env_degrade_after` sets how many
+environment-class failures are tolerated before degrading; a timeout or a spent signature degrades at
+once. `harness_timeout_sec` caps build/test validation time independently of agent turns.) When an
+environment is *systemically* broken — the same failure degrades package after package — `env_reprobe_every`
+(default **0** = off) speeds the run up: once a signature has degraded this run, the runner **skips the
+doomed harness** for later packages and degrades them directly, **re-probing** with the real harness every
+Nth package to catch a recovered environment. This loses no test coverage — a provisioning failure means
+the package's own tests never ran anyway, so only the futile build is skipped — and a passing re-probe
+immediately resumes full validation. A different stack (Rust, C#,
 Node, …) needs no runner code change — only its own descriptor; the bundled examples ship a worked
 Python + pytest descriptor (`examples/codex/3-with-infra/infra-adapter.json`) as **data**, not code.
 
@@ -280,9 +318,11 @@ narrow `Bash(...)` allowance). Explicit weights (`--ratio codex=6 --ratio claude
 agent name) distribute implementer turns by D'Hondt highest-averages, interleaved as evenly as possible
 (a weight of `0` excludes an agent); reviews always route cross-vendor. Failure classes:
 `content-reject`, `validation-fail`, `missing-tool`, `agent-stall`, `agent-timeout`, `quota-pause`
-(records vendor/excerpt/package/`pause_until`, does not count as rework), `needs-upstream`. The ladder
-is retry → vendor-handoff → quarantine → bounded needs-human, with a K-iteration rework bound
-(`max_rework_iters`) and deadlock detection.
+(records vendor/excerpt/package/`pause_until`, does not count as rework), `review-unavailable`,
+`environment-degraded`, and `needs-upstream`. Ordinary turn failures still retry or hand off and are
+bounded by the consecutive-failure deadlock guard. Recurring validation/spec/review failures feed the
+self-resolving decision ladder; environment failures can degrade to existence+scope with the full gate
+deferred instead of being misfiled as code failures.
 
 ## Outputs
 
@@ -300,26 +340,31 @@ writes, at the output root:
 - `implementation-manifest.json` — packages, statuses, artifacts, validation/review modes, terminal
   gate result, escalations;
 - `final-status-summary.md` — the human-readable summary;
-- `spec-decisions.md` — the appendable, traceable log of contested-spec decisions (resolved by reviewer
-  consensus or escalated to a human), each cited by ID in the relevant source file; and
+- `spec-decisions.md` — the appendable, traceable log of reviewer-consensus decisions, spec
+  advisory/override/auto-resolve decisions, scope grants, environment deferrals, command-center repairs,
+  foundation synthesis, and terminal-gate closure repairs; and
 - `run.log` — the canonical run log.
 
 Completion requires every non-superseded package `finalized` **and** a terminal integration gate green
 — an explicit terminal package, or a runner-synthesized full-harness final gate. The completion notice
-states the validation mode (`full` | `infra-degraded` | `degraded-review`), package counts, and any
-upstream escalation artifacts.
+states the run/review mode (`full` | `infra-degraded` | `degraded-review`), package counts, and any
+upstream escalation artifacts; per-package validation records may also show `environment-degraded` or
+`build-floor` where the runner explicitly deferred a host/environment gate or validated scaffold by shape.
 
 ## Resilience & resume
 
 - **Crash recovery.** On resume the runner reloads `dev_baton.json`; if an implementer turn was in
   flight and a completed increment is already waiting in that agent's drop-box, it **reuses that
   increment** (harvest → validate → review) instead of re-launching the agent, so a large, credit-billed
-  turn is never wasted. Otherwise it reconciles statuses from the command center + ledgers (a package
-  stuck `in-progress` is reset to a ready state; loose drop-box scratch is quarantined).
+  turn is never wasted. Otherwise it reconciles statuses from the command center + ledgers: `in-progress`
+  and `awaiting-review` return to ready states, transient blocks such as quota/reviewer unavailability
+  requeue, and loose drop-box scratch is quarantined.
 - **Command-center self-heal.** Every status/ledger write keeps a rolling pre-write backup and is
   integrity-checked before it commits — a write that would drop a package or fail to take effect is
-  refused (the run halts cleanly rather than corrupting canonical state). If the live backlog is ever
-  found unreadable, the runner restores the last known good backup.
+  refused. If the live backlog is ever found unreadable, the runner restores the last known good backup.
+  When validation errors are mechanically resolvable from the infra descriptor or DAG, the runner can
+  also repair class/location divergence, inject a missing foundation package, and wire omitted terminal
+  gate dependencies, recording each repair in `spec-decisions.md`.
 - **Watch mode.** With an agent's `driver` set to `watch`, the runner only arms the baton; the per-turn
   prompt carries a turn-check preamble (a standing-session poll, or a re-checking scheduled task,
   depending on the agent) so an externally-triggered agent acts only on its turn.
@@ -354,12 +399,20 @@ change before your first run.
 | `required_approvals` | `1` | Consecutive approving reviews of the same validated candidate before finalize; reviewers rotate (incl. a tagged self-review once every other agent has reviewed). |
 | `infra_command` | `[]` | **Legacy degraded-mode override only.** The per-project validate command lives in the infra descriptor (`validate.command`), which supersedes this. Empty → with no resolved descriptor the run is infra-degraded and uses generic fallback lanes. |
 | `infra_subdir` | `""` | Optional pin for the harness location in the degraded path; the descriptor's `harness_subdir` is authoritative when present. |
-| `max_rework_iters` | `4` | K — rework attempts for one package before it is blocked/escalated. |
-| `on_rework_exhausted` | `"halt"` | At K: `"halt"` (block the package **and** stop the run as needs-human), `"block"` (block it, keep other ready packages going), or `"retry"` (rework unbounded). |
+| `ai_self_heal` | `false` | Opt-in AI environment repair after an environment-class validation failure. Repairs are environment-only; source edits reject the heal. |
+| `ai_self_heal_attempts` | `1` | AI environment-repair shots per failure signature before deterministic degrade-and-defer. |
+| `env_degrade_after` | `2` | Environment-class failures tolerated before validation degrades to existence+scope and defers the full gate. Timeouts and spent AI-heal signatures degrade at once. |
+| `env_reprobe_every` | `0` | When a systemic environment failure has degraded this run, optionally skip the doomed harness for later packages and re-probe every Nth package. `0` means never skip. |
+| `harness_timeout_sec` | `0` | Timeout for build/test validation only. `0` inherits `turn_timeout_sec`; set lower to cap doomed harness runs without shortening agent turns. |
+| `max_rework_iters` | `8` | K — rework attempts for one package. With `spec_feasibility_debate: true`, reaching K queues terminal auto-resolve; with it disabled, `on_rework_exhausted` applies. Keep at least `spec_debate_after_rework + 2*spec_decision_verify_after` if you want advisory and override to verify before the cap. |
+| `on_rework_exhausted` | `"halt"` | Legacy behavior when `spec_feasibility_debate` is disabled: `"halt"` blocks and stops as needs-human, `"block"` blocks and keeps other work moving, `"retry"` reworks unbounded. |
 | `consecutive_failure_factor` | `2` | Deadlock guard: escalate the run to needs-human after `factor × agent count` **consecutive** turn failures (timeouts/stalls/missing-tool/content-reject; quota-pause excluded), reset on any finalize. Also bounds per-candidate **review-fault** re-reviews (`factor × reviewers`) before a package is blocked. Distinct from `max_rework_iters`. |
-| `oscillation_limit` | `5` | **Last-resort** escalation: after this many *unresolved* disagreements (a split the deliberation couldn't synthesize), block as `review-disagreement` and page a human with both positions. Resolved/ordinary reworks don't count. `0` disables. |
-| `reviewer_consensus` | `true` | On a review **split**, run a **deliberation** where reviewers propose and converge on a concrete resolution (a synthesis). Consensus → the resolution is recorded verbatim in `spec-decisions.md`, applied with a citing source comment, then finalized; only a genuinely irreconcilable split falls back to conservative rework. Needs ≥2 reviewer agents. |
+| `oscillation_limit` | `5` | Review non-convergence threshold. With `spec_feasibility_debate: true`, reaching it records an auto-resolve review decision; with it disabled, the legacy path blocks as `review-disagreement`. `0` disables. |
+| `reviewer_consensus` | `true` | On a review **split**, run a **deliberation** where reviewers propose and converge on a concrete resolution (a synthesis). Consensus → the resolution is recorded verbatim in `spec-decisions.md` and applied with a citing source comment; the applied diff is then **re-reviewed** (a fresh independent review) before finalizing. Only a genuinely irreconcilable split falls back to conservative rework. Needs ≥2 reviewer agents. |
 | `deliberation_rounds` | `2` | Max deliberation rounds for reviewers to converge on a resolution before a conservative rework — more rounds, more chances to synthesize. |
+| `spec_feasibility_debate` | `true` | When a package is **stuck because its spec can't be satisfied** (an infeasibility signature, `spec_debate_after_rework` stuck reworks, or a non-converging review), it climbs a **self-resolving** ladder — advisory → override → **auto-resolve** — recording each rung in `spec-decisions.md`. The terminal rung waives the unsatisfiable lane (or adopts a review resolution) and finalizes, so it **never escalates to a human** and never livelocks to the rework cap. `false` falls back to the legacy rework-cap halt. |
+| `spec_decision_verify_after` | `2` | **K** — after a spec-decision is recorded, if the **same** failure (by normalized signature) recurs for this many more reworks, the decision is deemed ineffective and the package escalates a rung (advisory → override → auto-resolve). |
+| `spec_debate_after_rework` | `3` | N stuck reworks on the **same** recurring failure that trigger the feasibility debate (infeasibility signatures trigger immediately). Keep below `max_rework_iters`. |
 | `turn_timeout_sec` | `3600` | Hard cap on one turn. |
 | `started_grace_sec` | `300` | How long to wait for a `started` marker (watch mode). |
 | `heartbeat_stall_sec` | `900` | Max heartbeat age before declaring a stall. |
@@ -401,10 +454,11 @@ The shipped `runner.config.json` documents each of these inline (and `gen_config
 ## Verifying it works
 
 A hermetic self-test drives a tiny example project end-to-end with mock agents — no real CLIs, no
-network — exercising the happy path plus the scope-violation, validation-fail, review-rework,
-content-reject, degraded-review, and weighted-ratio paths, the **crash-recovery** and
-**command-center self-heal** flows, the consensus/deliberation and review-fault paths, watch-preamble +
-ratio (legacy and generic) unit checks, and a parse/validate check against a real multi-package backlog:
+network — exercising the happy path plus scope violations, validation failures, review rework,
+content rejects, degraded review, weighted ratios, crash recovery, command-center self-heal, reviewer
+consensus, review faults, soft deletions, scope grants, placeholder/glob artifacts, environment
+degrade/re-probe, AI-heal bounds, process-tree timeout kills, foundation synthesis, terminal-gate repair,
+and the auto-resolve ladder:
 
 ```bash
 python selftest.py
@@ -416,19 +470,19 @@ python selftest.py
 agent_supervisor/
   core.py            crash-safe primitives (atomic write, sha256, run.log, backups)
   config.py          DevRunnerConfig / AgentConfig + loading + drive checks
-  intake.py          input intake + stage detection
   command_center.py  the wp-block parser, DAG, ready-set, gates, status rewriter
   state.py           DevBaton + per-package jsonl ledgers + resume reconciliation
   dropbox.py         the drop-box marker protocol
   manifest.py        patch_manifest.json parsing + hash verification
+  publish.py         harvest, atomic publish, soft deletions, archival/quarantine
   scope.py           the destination scope guard + descriptor-driven adapter
   infra.py           the AI-generated infra adapter (read a descriptor / infer one from the docs)
   worktree.py        ephemeral scoped worktrees + clean validation checkouts
-  validate.py        infra-harness invocation + infra-degraded fallback lanes
+  validate.py        infra-harness invocation + degraded/environment-aware fallback lanes
+  escalation.py      pure decision ladder helpers for spec/review auto-resolve
   review.py          cross-vendor / degraded-same-vendor selection + verdict parsing
   skills.py          run-start skill sync/audit + per-turn skill pointers
   agents.py          cli/watch drivers + per-turn implementer/reviewer prompts
-  publish.py         atomic publish + command-center status writes + completion artifacts
   notify.py          progress + completion notifications
   runner.py          the deterministic work-loop orchestrator
 run.py               CLI entrypoint

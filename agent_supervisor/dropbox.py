@@ -87,7 +87,7 @@ class DropBox:
             return ""
         try:
             with open(p, "r", encoding="utf-8-sig") as fh:
-                return fh.read().strip()[:1000]
+                return fh.read().strip()[:20000]
         except OSError:
             return ""
 

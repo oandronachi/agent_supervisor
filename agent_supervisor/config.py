@@ -142,6 +142,24 @@ class DevRunnerConfig:
     # Review policy: who reviews, how independent it must be, how many approvals finalize a package.
     require_cross_vendor_review: bool = True
     allow_degraded_review: bool = False
+    ai_self_heal: bool = False              # opt-in: in degraded/full validation, after a missing- or
+    #                                         unbuildable-environment failure, run AI env-repair turn(s) to
+    #                                         make the env runnable (environment-only; source edits are
+    #                                         rejected), then retry. Default off.
+    ai_self_heal_attempts: int = 1          # AI env-repair SHOTS per failure signature before giving up and
+    #                                         falling back to deterministic degrade-and-defer. 1 = one shot
+    #                                         (default); >1 retries. Guards against an endless AI-heal loop
+    #                                         on a structurally-unfixable environment (no human needed).
+    env_degrade_after: int = 2              # environment-class failures tolerated (reworked) before the
+    #                                         runner DEGRADES validation to existence+scope and DEFERS the
+    #                                         full gate. A timeout, or a spent AI-heal signature, degrades
+    #                                         at once.
+    env_reprobe_every: int = 0              # once the env is confirmed broken THIS run, SKIP the (doomed)
+    #                                         harness for later packages and degrade directly -- re-probing
+    #                                         with the real harness every Nth package to catch a recovered
+    #                                         env. Safe: a provisioning failure means the tests never ran
+    #                                         anyway, so nothing is skipped but the futile build. 0 (default)
+    #                                         = always run the harness (no skipping).
     required_approvals: int = 1             # consecutive approving reviews needed before finalize
     ratio_scope: str = "implement"          # 'implement' = ratio governs implementer turns; 'all' = global call ratio over implement+review
 
@@ -152,14 +170,18 @@ class DevRunnerConfig:
     infra_command: list = field(default_factory=list)   # OPTIONAL degraded-mode override only; the per-project validate command lives in the infra descriptor (infra-adapter.json)
     infra_subdir: str = ""                  # subfolder of infra_root holding the harness (auto-detected)
 
-    # Self-healing bounds: how hard the runner retries/reworks before it blocks a package or stops.
-    max_rework_iters: int = 4               # K: rework attempts before escalation
-    on_rework_exhausted: str = "halt"       # at K: 'halt' (stop the run for a human) | 'block' (mark blocked + keep going) | 'retry' (rework unbounded)
+    # Self-healing bounds: how hard the runner retries/reworks before a package reaches a terminal path.
+    max_rework_iters: int = 8               # K: with spec_feasibility_debate on, cap -> terminal auto-resolve; otherwise legacy on_rework_exhausted applies
+    on_rework_exhausted: str = "halt"       # legacy only when spec_feasibility_debate is off: 'halt' | 'block' | 'retry'
     consecutive_failure_factor: int = 2     # deadlock guard: escalate to needs-human after (this factor * agent count) consecutive turn failures; optional, default 2
-    oscillation_limit: int = 5              # last-resort escalation: after N UNRESOLVED disagreements (deliberation could not reach consensus); 0 disables
-    reviewer_consensus: bool = True         # on a review split, run a deliberation round so reviewers reconcile (then a decision, or conservative rework / human)
+    oscillation_limit: int = 5              # review non-convergence threshold; with spec_feasibility_debate on, cap -> terminal auto-resolve; 0 disables
+    reviewer_consensus: bool = True         # on a review split, run a deliberation round so reviewers reconcile (then a decision, or conservative rework)
     deliberation_rounds: int = 2            # max back-and-forth rounds for reviewers to converge on a concrete resolution before a conservative rework
+    spec_feasibility_debate: bool = True    # when a package is STUCK (an infeasibility signature, or N stuck reworks on the same failure), agents debate whether the SPEC is realistic and record a spec-decision; decisions ESCALATE (advisory -> override -> auto-resolve) and the terminal rung SELF-RESOLVES (never a human). On by default.
+    spec_debate_after_rework: int = 3       # N: stuck reworks on the same recurring failure that trigger the feasibility debate (infeasibility signatures trigger it immediately)
+    spec_decision_verify_after: int = 2     # K: after a spec-decision is recorded, if the SAME failure recurs for this many more reworks the decision is deemed ineffective and the package escalates a rung (advisory -> override -> auto-resolve)
     turn_timeout_sec: int = 3600
+    harness_timeout_sec: int = 0            # 0 = inherit turn_timeout_sec. Caps build/test VALIDATION (harness + fallback lanes) shorter than agent turns, so a doomed build/hang gives up sooner without shortening agent thinking time.
     started_grace_sec: int = 300
     heartbeat_stall_sec: int = 900
     poll_interval_sec: int = 15
@@ -401,18 +423,26 @@ def load_config(implementation_root: str, command_center: str, docs: str = None,
         agent_ratio=dict(j.get("agent_ratio", {})),
         require_cross_vendor_review=bool(j.get("require_cross_vendor_review", True)),
         allow_degraded_review=bool(j.get("allow_degraded_review", False)),
+        ai_self_heal=bool(j.get("ai_self_heal", False)),
+        ai_self_heal_attempts=max(1, int(j.get("ai_self_heal_attempts", 1))),
+        env_degrade_after=max(1, int(j.get("env_degrade_after", 2))),
+        env_reprobe_every=max(0, int(j.get("env_reprobe_every", 0))),
         required_approvals=max(1, int(j.get("required_approvals", 1) or 1)),
         ratio_scope=str(j.get("ratio_scope", "implement") or "implement"),
         class_priority=dict(j.get("class_priority", {}) or {}),
         infra_command=list(j.get("infra_command", []) or []),
         infra_subdir=j.get("infra_subdir", ""),
-        max_rework_iters=int(j.get("max_rework_iters", 4)),
+        max_rework_iters=int(j.get("max_rework_iters", 8)),
         on_rework_exhausted=str(j.get("on_rework_exhausted", "halt") or "halt"),
         consecutive_failure_factor=max(1, int(j.get("consecutive_failure_factor", 2))),
         oscillation_limit=int(j.get("oscillation_limit", 5)),
         reviewer_consensus=bool(j.get("reviewer_consensus", True)),
         deliberation_rounds=max(1, int(j.get("deliberation_rounds", 2))),
+        spec_feasibility_debate=bool(j.get("spec_feasibility_debate", True)),
+        spec_debate_after_rework=max(1, int(j.get("spec_debate_after_rework", 3))),
+        spec_decision_verify_after=max(1, int(j.get("spec_decision_verify_after", 2))),
         turn_timeout_sec=int(j.get("turn_timeout_sec", 3600)),
+        harness_timeout_sec=int(j.get("harness_timeout_sec", 0)),
         started_grace_sec=int(j.get("started_grace_sec", 300)),
         heartbeat_stall_sec=int(j.get("heartbeat_stall_sec", 900)),
         poll_interval_sec=int(j.get("poll_interval_sec", 15)),

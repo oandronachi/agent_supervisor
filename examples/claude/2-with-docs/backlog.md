@@ -2,8 +2,9 @@
 
 The same tiny library as level 1, but now a written spec is supplied with `--docs` (see
 `docs/prd.md`). The implementer must follow the spec and the reviewer judges against it as well as the
-acceptance criteria. Still **infra-degraded** (no build/test harness), so validation is structural +
-review — there is no test run yet (that is level 3).
+acceptance criteria. Still **infra-degraded** because no build/test harness is supplied, so validation
+checks artifact presence, declared scope, repo shape, and reviewer consensus. There is no test run yet
+(that is level 3).
 
 ```wp
 id: TK-0010

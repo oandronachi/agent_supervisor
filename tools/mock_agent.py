@@ -85,6 +85,27 @@ def _oneshot(wp_id: str, tag: str) -> bool:
     return True
 
 
+def _worktree_has(root: str, marker: str) -> bool:
+    """True if any file under the reviewer's checkout already contains `marker` (e.g. an applied
+    'SPEC-DECISION <id>' citation). Lets the mock reviewer recognize a VERIFICATION re-review -- the
+    agreed fix is already present -- and APPROVE instead of re-proposing the resolution."""
+    if not root or not os.path.isdir(root):
+        return False
+    for dp, _dn, fns in os.walk(root):
+        if ".agent-drop" in dp.split(os.sep):
+            continue
+        for fn in fns:
+            if fn == "spec-decisions.md":          # match the APPLIED source citation, not the log itself
+                continue
+            try:
+                with open(os.path.join(dp, fn), encoding="utf-8", errors="ignore") as fh:
+                    if marker in fh.read():
+                        return True
+            except Exception:
+                pass
+    return False
+
+
 def _stub_for(dest: str, wp_id: str, broken: bool, worktree: str = None, decision_id: str = "") -> bytes:
     ext = os.path.splitext(dest)[1].lower()
     sentinel = "BROKEN" if broken else "OK"
@@ -246,6 +267,8 @@ def do_reviewer(args) -> int:
         return 0
     _m = cc.parse(open(args.cc, encoding="utf-8-sig").read())
     _att = _attest_skills(_m.by_id.get(args.wp), args.worktree)
+    if os.environ.get("MOCK_REVIEWER_NO_ATTEST") == args.wp:
+        _att = []   # reviewer OMITS skills attestation -> exercises the attestation soften/hard gate
     if os.environ.get("MOCK_DELIBERATE") == args.wp:
         d = os.environ.get("MOCK_ONESHOT_DIR") or tempfile.gettempdir()
         os.makedirs(d, exist_ok=True)
@@ -264,6 +287,15 @@ def do_reviewer(args) -> int:
                json.dumps({"agent_id": args.id, "turn_seq": args.turn, "wp_id": args.wp}).encode())
         return 0
     if os.environ.get("MOCK_SYNTH") == args.wp:
+        # VERIFICATION re-review: the agreed synthesis is already applied + cited in the candidate ->
+        # APPROVE (settled; do not re-propose). Mirrors the verification prompt the real reviewer gets.
+        if _worktree_has(args.worktree, "SPEC-DECISION"):
+            review = {"verdict": "approved", "reason": None,
+                      "notes": "verify: agreed resolution applied + cited", "skills_consulted": _att}
+            _write(os.path.join(drop, "review.json"), json.dumps(review, indent=2).encode())
+            _write(os.path.join(drop, f"{args.wp}.done"),
+                   json.dumps({"agent_id": args.id, "turn_seq": args.turn, "wp_id": args.wp}).encode())
+            return 0
         d = os.environ.get("MOCK_ONESHOT_DIR") or tempfile.gettempdir()
         os.makedirs(d, exist_ok=True)
         cf = os.path.join(d, ("synth_" + args.wp).replace("/", "_"))

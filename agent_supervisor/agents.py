@@ -105,7 +105,11 @@ _DROPBOX_IMPL = (
     "  4. Write patch_manifest.json with schema_version 1, work_package_id, role 'implementer', "
     "baseline_rev (from the baton), and a files[] array where each entry has src (e.g. "
     "files/<dest>), dest (the file's path in the repo), sha256 (hex of the file bytes){hash_note}, "
-    "and work_product_class ({wp_class}). Record any build/smoke commands you ran in commands_run[].\n"
+    "and work_product_class ({wp_class}). To REMOVE an existing in-scope file, add its repo path to a "
+    "deletions[] array — the runner removes it by MOVING it into _historical_files as "
+    "<timestamp>_deleted_<name> (the same way a replaced file is archived; nothing is destroyed). You "
+    "cannot remove a file by merely omitting it from files[]. Record any build/smoke commands you ran in "
+    "commands_run[].\n"
     "  5. Optionally list any extra produced paths in output-references.txt.\n"
     "  6. Write {wp_id}.done (JSON: agent_id, turn_seq, wp_id) last, to signal completion.\n"
     "  If you cannot complete the package, write error.txt explaining why and stop."
@@ -173,10 +177,26 @@ def _rework_block(feedback, has_prior) -> str:
     lines = ["This is a REWORK of a previous attempt for this package."]
     if has_prior:
         lines.append("Your previous files are ALREADY in your worktree -- READ and EDIT them to "
-                     "address the finding below; do NOT start from scratch. Still resubmit the "
+                     "address the finding(s) below; do NOT start from scratch. Still resubmit the "
                      "COMPLETE file set in your manifest (every declared destination), not just the "
                      "changed files.")
-    if f.get("reason") or f.get("artifact_ptr") or f.get("clause_ptr") or f.get("notes"):
+    findings = f.get("findings")
+    if findings:
+        lines.append(f"PRIOR FINDINGS TO ADDRESS -- all {len(findings)} distinct issue(s) raised for this "
+                     "package so far, most recent first. Resolve EVERY one, and do NOT reintroduce a fix for "
+                     "an earlier finding while addressing a newer one:")
+        for i, fd in enumerate(findings, 1):
+            seen = fd.get("count", 1)
+            lines.append(f"  {i}." + (f" (raised {seen}x)" if seen > 1 else ""))
+            if fd.get("reason"):
+                lines.append(f"       - reason: {fd['reason']}")
+            if fd.get("artifact_ptr"):
+                lines.append(f"       - file/symbol (artifact_ptr): {fd['artifact_ptr']}")
+            if fd.get("clause_ptr"):
+                lines.append(f"       - clause (clause_ptr): {fd['clause_ptr']}")
+            if fd.get("notes"):
+                lines.append(f"       - notes: {fd['notes']}")
+    elif f.get("reason") or f.get("artifact_ptr") or f.get("clause_ptr") or f.get("notes"):
         lines.append("PRIOR REVIEW FINDING TO ADDRESS:")
         if f.get("reason"):
             lines.append(f"  - reason: {f['reason']}")
@@ -187,6 +207,24 @@ def _rework_block(feedback, has_prior) -> str:
         if f.get("notes"):
             lines.append(f"  - reviewer notes: {f['notes']}")
     return "\n".join(lines) + "\n\n"
+
+
+def _spec_decisions_clause(cfg) -> str:
+    """A standing instruction pointing EVERY agent (implementer or reviewer, any package, any turn,
+    including after a restart) at the persistent `spec-decisions.md` log at the repo root, so prior
+    OVERRIDING decisions and advisories are honored project-wide — not just by the turn that recorded
+    them. Returns '' until the log exists."""
+    try:
+        import os
+        if not os.path.isfile(os.path.join(cfg.implementation_root, "spec-decisions.md")):
+            return ""
+    except Exception:
+        return ""
+    return ("PRIOR SPEC DECISIONS — BINDING: a `spec-decisions.md` log exists at the repository root. "
+            "READ it before you start and treat every entry as authoritative for the WHOLE project: keep "
+            "and apply the agreed overrides/advisories (e.g. a repinned dependency or a relaxed "
+            "constraint), never reintroduce a choice a decision overrode, and cite the relevant "
+            "`SPEC-DECISION <DEC-id>` in a source comment where it applies.\n\n")
 
 
 def build_implementer_prompt(cfg: DevRunnerConfig, agent: AgentConfig, baton: DevBaton,
@@ -202,6 +240,7 @@ def build_implementer_prompt(cfg: DevRunnerConfig, agent: AgentConfig, baton: De
         f"you because it is your turn; implement exactly one work package, then exit.\n\n"
         f"{_wp_brief(wp)}\n\n"
         f"{_rework_block(rework_feedback, has_prior)}"
+        f"{_spec_decisions_clause(cfg)}"
         f"Locations:\n{_locations(cfg, baton)}\n\n"
         f"Rules:\n"
         f"- Produce ONLY {wp.wp_class} artifacts for this package — do not mix in another class's work.\n"
@@ -232,9 +271,9 @@ def _review_frame(peer_positions) -> str:
             extra = p.get("notes") or p.get("reason") or ""
             if p.get("artifact_ptr"):
                 extra = f"{p['artifact_ptr']} -- {extra}"
-            d += f" -- {str(extra)[:240]}"
+            d += f" -- {str(extra)[:4000]}"
         if p.get("proposed_resolution"):
-            d += f"  [proposes: {str(p['proposed_resolution'])[:240]}]"
+            d += f"  [proposes: {str(p['proposed_resolution'])[:4000]}]"
         lines.append(d)
     lines.append("Re-examine the candidate AND the cited spec, then CONVERGE -- prefer to agree. If the "
                  "acceptance criterion is ambiguous or looks self-contradictory (e.g. it mandates two things "
@@ -248,9 +287,25 @@ def _review_frame(peer_positions) -> str:
     return "\n".join(lines)
 
 
+def _verify_frame(decision) -> str:
+    """Framing for a VERIFICATION re-review: a reviewer-consensus decision was already AGREED in
+    deliberation and APPLIED -- the reviewer only confirms it landed + is cited, and must NOT re-open
+    the settled point (that re-litigation is exactly what finalize-direct used to avoid)."""
+    d = decision or {}
+    did = d.get("id", "?")
+    summ = str(d.get("summary") or d.get("verdict") or "")[:600]
+    rat = str(d.get("rationale") or "")[:600]
+    return ("This is a VERIFICATION review, NOT a fresh judgement. Independent reviewers ALREADY reached "
+            f"consensus on the fix in deliberation -- recorded as {did} in spec-decisions.md: \"{summ}\""
+            + (f" (rationale: {rat})" if rat else "") + ". This candidate APPLIES that agreed resolution. "
+            f"Your ONLY job is to confirm it was applied faithfully and cited with a `SPEC-DECISION {did}` "
+            "source comment. APPROVE unless the agreed resolution is genuinely missing or misapplied. Do "
+            "NOT re-open it, propose a different resolution, or raise new findings on the settled point.")
+
+
 def build_reviewer_prompt(cfg: DevRunnerConfig, agent: AgentConfig, baton: DevBaton,
                           wp, implementer_name: str, validation_summary: dict,
-                          skill_clause: str, peer_positions=None) -> str:
+                          skill_clause: str, peer_positions=None, verify_decision=None) -> str:
     from . import skills   # local import: skills has no back-dependency on agents
     vs = validation_summary or {}
     mode = vs.get("mode", "?")
@@ -270,8 +325,9 @@ def build_reviewer_prompt(cfg: DevRunnerConfig, agent: AgentConfig, baton: DevBa
         _preamble(cfg, agent, baton) +
         f"You are the {agent.name} REVIEWER for an agent_supervisor build, reviewing work package "
         f"{wp.id} implemented by {implementer_name}. {_stance} Do one review, then exit.\n"
-        f"{_review_frame(peer_positions)}\n\n"
+        f"{_verify_frame(verify_decision) if verify_decision else _review_frame(peer_positions)}\n\n"
         f"{_wp_brief(wp)}\n\n"
+        f"{_spec_decisions_clause(cfg)}"
         f"Locations:\n{_locations(cfg, baton)}\n"
         f"The candidate artifacts to review are in your worktree (the clean validation checkout).\n\n"
         f"Runner validation already PASSED in a clean checkout (mode={mode}). Your job is the "
@@ -344,10 +400,30 @@ class WatchAgentDriver(AgentDriver):
         return TriggerResult(launched=False, detail="watch: state armed, awaiting external trigger")
 
 
+def _kill_process_tree(proc) -> None:
+    """Force-kill a child process AND all its descendants, so a wedged grandchild (e.g. `uv` building a
+    dependency) can't keep a turn alive past its timeout. Windows: `taskkill /F /T` kills the tree by PID;
+    POSIX: kill the child's process group (the child is spawned with start_new_session=True). Best-effort --
+    any failure falls back to killing just the direct child."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+        else:
+            import signal
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 class CliAgentDriver(AgentDriver):
-    """Synchronously run the agent's headless CLI for one turn (up to timeout_sec), with API-key
-    vars scrubbed from the child env and stdout/stderr captured into the drop-box for debugging.
-    The argv is the agent's role-specific command (Claude review = no Bash)."""
+    """Synchronously run the agent's headless CLI for one turn (up to timeout_sec), with API-key vars
+    scrubbed from the child env and stdout/stderr captured to FILES in the drop-box for debugging. The
+    argv is the agent's role-specific command (Claude review = no Bash). On timeout the WHOLE process tree
+    is force-killed -- capturing to files (not inherited pipes) means a grandchild holding a pipe open can
+    never hang the timeout, so a wedged turn always returns instead of freezing the runner."""
     kind = "cli"
 
     def trigger(self, cfg, agent, baton, prompt_text, timeout_sec) -> TriggerResult:
@@ -359,21 +435,53 @@ class CliAgentDriver(AgentDriver):
         tok["prompt_text"] = prompt_text if uses_arg else ""
         argv = resolve_argv([_subst(part, tok) for part in command])
         cwd = agent.cli_cwd or baton.worktree_path or cfg.project_root
-        kwargs = dict(cwd=cwd, capture_output=True, text=True, timeout=timeout_sec, env=child_env())
-        if uses_arg:
-            kwargs["stdin"] = subprocess.DEVNULL
-        else:
-            kwargs["input"] = prompt_text
+        # Capture to FILES (not inherited pipes) + Popen, so a timeout can force-kill the whole PROCESS TREE.
+        # With capture_output pipes, a grandchild (e.g. uv) that inherits and holds the pipe open makes
+        # subprocess.run's timeout-kill hang draining it -> the turn never returns and the runner wedges.
         try:
-            proc = subprocess.run(argv, **kwargs)
-        except subprocess.TimeoutExpired as exc:
-            self._dump(baton, getattr(exc, "stdout", None), getattr(exc, "stderr", None))
-            return TriggerResult(launched=True, timed_out=True, detail="cli timed out")
+            os.makedirs(baton.drop_box, exist_ok=True)
+            of = open(os.path.join(baton.drop_box, "_cli-stdout.txt"), "w", encoding="utf-8", errors="replace")
+            ef = open(os.path.join(baton.drop_box, "_cli-stderr.txt"), "w", encoding="utf-8", errors="replace")
+        except Exception:
+            of = ef = None
+        popen_kw = dict(cwd=cwd, env=child_env(), text=True)
+        if os.name != "nt":
+            popen_kw["start_new_session"] = True   # own process group so killpg reaches the whole tree
+        try:
+            proc = subprocess.Popen(argv, stdout=(of or subprocess.DEVNULL), stderr=(ef or subprocess.DEVNULL),
+                                    stdin=(subprocess.DEVNULL if uses_arg else subprocess.PIPE), **popen_kw)
         except FileNotFoundError as exc:
+            for f in (of, ef):
+                if f:
+                    f.close()
             return TriggerResult(launched=False, detail=f"cli not found: {exc}")
-        self._dump(baton, proc.stdout, proc.stderr)
-        return TriggerResult(launched=True, returncode=proc.returncode,
-                             detail=(proc.stderr or proc.stdout or "").strip()[:500])
+        timed_out = False
+        try:
+            proc.communicate(input=(None if uses_arg else prompt_text), timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)                # codex + uv + descendants -> captured files close, no hang
+            try:
+                proc.communicate(timeout=15)
+            except Exception:
+                pass
+            timed_out = True
+        finally:
+            for f in (of, ef):
+                if f:
+                    try:
+                        f.close()
+                    except Exception:
+                        pass
+        if timed_out:
+            return TriggerResult(launched=True, timed_out=True, detail="cli timed out (process tree killed)")
+        tail = ""
+        try:
+            tail = (open(os.path.join(baton.drop_box, "_cli-stderr.txt"), encoding="utf-8", errors="replace").read()
+                    or open(os.path.join(baton.drop_box, "_cli-stdout.txt"), encoding="utf-8", errors="replace").read()
+                    or "").strip()[:8000]
+        except Exception:
+            pass
+        return TriggerResult(launched=True, returncode=proc.returncode, detail=tail)
 
     @staticmethod
     def _dump(baton, out, err) -> None:

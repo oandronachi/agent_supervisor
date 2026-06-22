@@ -15,6 +15,8 @@ Manifest shape (schema_version 1):
         {"src": "files/include/example.hpp", "dest": "include/example.hpp",
          "sha256": "hex", "work_product_class": "<class>"}
       ],
+      "deletions": ["path/to/remove.ext"],   # optional: in-scope paths to remove (the runner MOVES each to
+                                             # _historical_files as <ts>_deleted_<name>; nothing is destroyed)
       "commands_run": [{"cmd": "...", "cwd": "...", "exit_code": 0, "summary": "..."}],
       "smoke_results": [],
       "notes": ""
@@ -44,6 +46,7 @@ class Manifest:
     role: str
     baseline_rev: Optional[str]
     files: List[ManifestFile]
+    deletions: list = field(default_factory=list)   # repo paths to remove (moved to _historical_files/<ts>_deleted_<name>)
     commands_run: list = field(default_factory=list)
     smoke_results: list = field(default_factory=list)
     notes: str = ""
@@ -67,12 +70,15 @@ def parse(path: str) -> Manifest:
             work_product_class=(str(f["work_product_class"]).strip().upper()
                                 if f.get("work_product_class") else None),
         ))
+    deletions = [str(x).strip().replace("\\", "/").strip("/")
+                 for x in (d.get("deletions", []) or []) if str(x).strip()]
     return Manifest(
         schema_version=int(d.get("schema_version", 0)),
         work_package_id=str(d.get("work_package_id", "")).strip(),
         role=str(d.get("role", "")).strip(),
         baseline_rev=(str(d["baseline_rev"]).strip() if d.get("baseline_rev") else None),
         files=files,
+        deletions=deletions,
         commands_run=list(d.get("commands_run", []) or []),
         smoke_results=list(d.get("smoke_results", []) or []),
         notes=str(d.get("notes", "")),
@@ -97,8 +103,8 @@ def validate(manifest: Manifest, drop, expected_wp_id: str, require_hash: bool,
     if manifest.work_package_id != expected_wp_id:
         errors.append(f"manifest work_package_id '{manifest.work_package_id}' "
                       f"!= assigned '{expected_wp_id}'")
-    if not manifest.files:
-        errors.append("manifest declares no files")
+    if not manifest.files and not manifest.deletions:
+        errors.append("manifest declares no files or deletions")
     for f in manifest.files:
         if not f.src or not f.dest:
             errors.append(f"file entry missing src/dest: {f}")
@@ -121,4 +127,7 @@ def validate(manifest: Manifest, drop, expected_wp_id: str, require_hash: bool,
             errors.append(f"missing required sha256 for {f.dest}")   # a shelled agent must always hash its output
         if expected_class and f.work_product_class and f.work_product_class != expected_class:
             errors.append(f"file {f.dest} class {f.work_product_class} != package class {expected_class}")
+    for dp in manifest.deletions:
+        if safe_relpath(dp) is None:
+            errors.append(f"unsafe deletion path: {dp}")   # a deletion must stay inside the tree (no abs, no '..')
     return (len(errors) == 0), errors
